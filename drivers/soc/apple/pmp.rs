@@ -21,7 +21,6 @@ use kernel::{
         io_project,
         Io,
         IoBase,
-        IoSysMap,
         Mmio,
         Region, //
     },
@@ -370,7 +369,7 @@ impl rtkit::Buffer for NoBuffer {
     fn iova(&self) -> Result<usize> {
         unreachable!()
     }
-    fn buf(&mut self) -> Result<IoSysMap<'_, u8>> {
+    fn buf(&mut self) -> Result<kernel::iosys_map::IoSysMapRef<'_, u8>> {
         unreachable!()
     }
 }

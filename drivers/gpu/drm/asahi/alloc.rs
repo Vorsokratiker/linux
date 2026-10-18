@@ -16,7 +16,8 @@ use kernel::{
     drm::mm,
     error::Result,
     prelude::*,
-    str::CString, //
+    str::CString,
+    sync::{Arc, Mutex}, //
 };
 
 use crate::debug::*;
@@ -398,8 +399,18 @@ pub(crate) trait Allocator {
         let size = mem::size_of::<T>() * count;
         let align = mem::align_of::<T>();
 
+        crate::debug::g15_trace(format_args!(
+            "array_empty_tagged {}: {:#x} bytes; alloc next",
+            core::str::from_utf8(tag).unwrap_or("?"), size
+        ));
         let alloc = self.alloc_generic(size, align, Some(u32::from_le_bytes(*tag)))?;
-        GpuArray::<T, GenericAlloc<T, Self::Raw>>::empty(alloc, count)
+        crate::debug::g15_trace(format_args!(
+            "array_empty_tagged: allocated at {:#x}; zero fill next",
+            alloc.gpu_ptr()
+        ));
+        let arr = GpuArray::<T, GenericAlloc<T, Self::Raw>>::empty(alloc, count);
+        crate::debug::g15_trace(format_args!("array_empty_tagged: zero fill done"));
+        arr
     }
 
     /// Allocate an empty `GpuOnlyArray` of a given type and length.
@@ -412,6 +423,372 @@ pub(crate) trait Allocator {
 
         let alloc = self.alloc_generic(size, align, None)?;
         GpuOnlyArray::<T, GenericAlloc<T, Self::Raw>>::new(alloc, count)
+    }
+}
+
+/// Raw allocation mapped through G15's accelerator-shared UAT bank 1.
+pub(crate) struct G15SharedBank1Allocation {
+    dev: AsahiDevRef,
+    ptr: Option<NonNull<u8>>,
+    gpu_ptr: u64,
+    _mapping: mmu::G15SharedBank1Mapping,
+    obj: crate::gem::ObjectRef,
+}
+
+unsafe impl Send for G15SharedBank1Allocation {}
+unsafe impl Sync for G15SharedBank1Allocation {}
+
+impl Drop for G15SharedBank1Allocation {
+    fn drop(&mut self) {
+        if debug_enabled(DebugFlags::FillAllocations) {
+            if let Ok(mut vmap) = self.obj.vmap() {
+                vmap.memset(0x42);
+            }
+        }
+    }
+}
+
+impl RawAllocation for G15SharedBank1Allocation {
+    fn ptr(&self) -> Option<NonNull<u8>> { self.ptr }
+    fn gpu_ptr(&self) -> u64 { self.gpu_ptr }
+    fn device(&self) -> &AsahiDevice { &self.dev }
+}
+
+pub(crate) type G15SharedGpuObject<T> =
+    GpuObject<T, GenericAlloc<T, G15SharedBank1Allocation>>;
+pub(crate) type G15SharedGpuArray<T> =
+    GpuArray<T, GenericAlloc<T, G15SharedBank1Allocation>>;
+
+/// Small-object allocator for the firmware-owned/shared G15 bank-1 aperture.
+pub(crate) struct G15SharedBank1Allocator {
+    dev: AsahiDevRef,
+    bank1: mmu::G15SharedBank1,
+    aperture: mmu::G15SharedBank1Aperture,
+    prot: mmu::Prot,
+    min_align: usize,
+    cpu_maps: bool,
+    notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    notify_mode: mmu::G15MappingNotifyMode,
+}
+
+impl G15SharedBank1Allocator {
+    /// Allocate one exact Apple-style shared-data array at the mapping page
+    /// base. Unlike the generic allocator helpers this deliberately omits debug
+    /// headers/trailing overflow padding, because either would change the FWVA
+    /// of the ABI object. The complete rounded backing is zeroed, matching
+    /// AGXFirmware::allocateSharedData().
+    #[allow(dead_code)]
+    pub(crate) fn array_empty_shared_data<T: Sized + Default>(
+        &mut self,
+        count: usize,
+    ) -> Result<G15SharedGpuArray<T>> {
+        let size = mem::size_of::<T>() * count;
+        let rounded = (size + mmu::UAT_PGSZ - 1) & !mmu::UAT_PGMSK;
+        let raw = self.alloc(size, mmu::UAT_PGSZ)?;
+
+        if let Some(p) = raw.ptr() {
+            // SAFETY: G15SharedBank1Allocator::alloc() rounds the backing to
+            // `rounded` bytes and page alignment above forces its logical
+            // offset to zero, so the whole mapped backing is writable here.
+            unsafe { p.as_ptr().write_bytes(0, rounded) };
+        } else {
+            return Err(EINVAL);
+        }
+
+        let alloc = GenericAlloc {
+            alloc: raw,
+            alloc_size: size,
+            debug_offset: 0,
+            padding: 0,
+            tag: 0,
+            pad_word: GUARD_MARKER | 0x81818181,
+            _p: PhantomData,
+        };
+        GpuArray::<T, GenericAlloc<T, G15SharedBank1Allocation>>::empty(alloc, count)
+    }
+
+    pub(crate) fn new(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        prot: mmu::Prot,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range7,
+            prot,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated normal eGartRange-7 allocator for exact G15 command-buffer
+    /// stamp/shared-event storage. E092 proves this is the compact-0x007 /
+    /// 0x...0447 class, distinct from the FList FW-Uncached 0x...044b class.
+    #[allow(dead_code)]
+    pub(crate) fn new_range7_event(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range7,
+            prot: mmu::PROT_G15_RANGE7_FW,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated normal eGartRange-7 allocator for G15 timestamp-queue
+    /// resource-stack backings. The early native write1337 capture maps the
+    /// selected state through a compact 0x00b / 0x...044b leaf.
+    #[allow(dead_code)]
+    pub(crate) fn new_range7_timestamp_queue(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range7QueueState,
+            prot: mmu::PROT_G15_RANGE7_QUEUE_STATE,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated normal eGartRange-7 allocator for G15 firmware channel-memory
+    /// resource-stack backings. The early native write1337 capture maps the
+    /// selected state through a compact 0x00b / 0x...044b leaf.
+    #[allow(dead_code)]
+    pub(crate) fn new_range7_channel_memory(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range7QueueState,
+            prot: mmu::PROT_G15_RANGE7_QUEUE_STATE,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated eGartRange-7 allocator for the exact 8-byte AGXUMAFList
+    /// FW-Uncached-State object. It shares the collision-safe range-7 VA arena
+    /// with PM/q22 but fixes the distinct compact-0x00b protection class.
+    #[allow(dead_code)]
+    pub(crate) fn new_range7_flist(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range7FList,
+            prot: mmu::PROT_G15_RANGE7_FLIST_FW,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated eGartRange-7 allocator for exact G15 UMA HWMetrics. E097
+    /// proves compact SecureGart option 0x30b and leaf 0x...040b, bit-identical
+    /// to the existing firmware/GPU shared uncached R/W protection shape.
+    #[allow(dead_code)]
+    pub(crate) fn new_range7_hwmetrics(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range7HWMetrics,
+            prot: mmu::PROT_GPU_FW_SHARED_RW,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated special eGartRange-8 allocator for exact G15
+    /// `_AGFIChannelState` resource-stack backings. E116 proves compact option
+    /// 0x003 / leaf 0x...0443, with a distinct semantic ownership boundary
+    /// from FList Page-Pool-State despite the bit-identical protection shape.
+    #[allow(dead_code)]
+    pub(crate) fn new_range8_channel_state(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range8,
+            prot: mmu::PROT_G15_RANGE8_FW,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated special eGartRange-8 allocator for exact G15 cached
+    /// firmware channel-memory resource-stack backings. E122 proves compact
+    /// option 0x003 / leaf 0x...0443, identical to the established range-8
+    /// protection shape but with a separate semantic ownership boundary.
+    #[allow(dead_code)]
+    pub(crate) fn new_range8_channel_memory(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range8,
+            prot: mmu::PROT_G15_RANGE8_FW,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated exact G15 `_AGFISchedulerState` range-8 allocator. E126
+    /// proves the command-queue scheduler-state resource stack uses ordinary
+    /// special range 8: compact option 0x003 / leaf 0x...0443. Keeping this
+    /// semantic constructor separate prevents accidental use of range 7.
+    #[allow(dead_code)]
+    pub(crate) fn new_range8_scheduler_state(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range8,
+            prot: mmu::PROT_G15_RANGE8_FW,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Dedicated eGartRange-8 allocator for G15 FList Page-Pool State objects.
+    /// The protection class is fixed by the exact E075 leaf proof rather than
+    /// supplied by callers, keeping PM/range-7 attributes impossible here.
+    #[allow(dead_code)]
+    pub(crate) fn new_range8(
+        dev: &AsahiDevice,
+        bank1: mmu::G15SharedBank1,
+        min_align: usize,
+        mut cpu_maps: bool,
+        notifier: Option<Arc<Mutex<mmu::G15MappingNotifier>>>,
+    ) -> Self {
+        if debug_enabled(DebugFlags::ForceCPUMaps) { cpu_maps = true; }
+        Self {
+            dev: dev.into(),
+            bank1,
+            aperture: mmu::G15SharedBank1Aperture::Range8,
+            prot: mmu::PROT_G15_RANGE8_FW,
+            min_align,
+            cpu_maps,
+            notifier,
+            notify_mode: mmu::G15MappingNotifyMode::Immediate,
+        }
+    }
+
+    /// Exact 23J220 bootstrap resource policy: the PTE exists before the q22
+    /// producer gate is enabled, so the initial map is intentionally silent.
+    /// Once the shared notifier is activated, later growth and eventual
+    /// teardown use ordinary q22 map/unmap publication.
+    #[allow(dead_code)]
+    pub(crate) fn after_q22_activation(mut self) -> Self {
+        self.notify_mode = mmu::G15MappingNotifyMode::AfterActivation;
+        self
+    }
+}
+
+impl Allocator for G15SharedBank1Allocator {
+    type Raw = G15SharedBank1Allocation;
+    fn cpu_maps(&self) -> bool { self.cpu_maps }
+    fn min_align(&self) -> usize { self.min_align }
+
+    fn alloc(&mut self, size: usize, align: usize) -> Result<Self::Raw> {
+        let size_aligned = (size + mmu::UAT_PGSZ - 1) & !mmu::UAT_PGMSK;
+        let align = self.min_align.max(align);
+        let offset = (size_aligned - size) & !(align - 1);
+        let mut obj = crate::gem::new_kernel_object(&self.dev, size_aligned)?;
+        let p = obj.vmap()?.as_mut_ptr() as *mut u8;
+        if debug_enabled(DebugFlags::FillAllocations) { obj.vmap()?.memset(0xde); }
+        let mapping = self.bank1.map(
+            self.aperture,
+            &obj.gem,
+            size_aligned,
+            self.min_align.max(mmu::UAT_PGSZ) as u64,
+            self.prot,
+            true,
+            self.notifier.clone(),
+            self.notify_mode,
+        )?;
+        let iova = mapping.iova();
+        let ptr = unsafe { p.add(offset) };
+        Ok(G15SharedBank1Allocation {
+            dev: self.dev.clone(),
+            ptr: NonNull::new(ptr),
+            gpu_ptr: iova + offset as u64,
+            _mapping: mapping,
+            obj,
+        })
     }
 }
 
@@ -617,6 +994,78 @@ impl Drop for HeapAllocation {
     }
 }
 
+/// A heap range reserved at a fixed VA with its own PTE class
+/// ([`HeapAllocator::reserve_fixed`]). Dropping it restores the heap's class
+/// on the range and then releases the reservation. Drop it only after every
+/// GPU user of the range has retired.
+pub(crate) struct HeapFixedRange {
+    vm: mmu::Vm,
+    range: Range<u64>,
+    heap_prot: mmu::Prot,
+    ptr: NonNull<u8>,
+    // Keeps the heap (and with it the backing block) alive.
+    node: Option<mm::Node<HeapAllocatorInner, HeapAllocationInner>>,
+}
+
+// SAFETY: like `HeapAllocationInner`, this only points to raw memory.
+unsafe impl Send for HeapFixedRange {}
+// SAFETY: as above.
+unsafe impl Sync for HeapFixedRange {}
+
+impl HeapFixedRange {
+    /// First GPUVA (the requested fixed VA).
+    pub(crate) fn gpu_va(&self) -> u64 {
+        self.range.start
+    }
+
+    /// Size in bytes.
+    pub(crate) fn len(&self) -> usize {
+        (self.range.end - self.range.start) as usize
+    }
+
+    /// CPU view of the range.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` covers `len()` bytes of a live, CPU-mapped heap
+        // block that is reserved for this object.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len()) }
+    }
+
+    /// Mutable CPU view of the range.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as in `as_slice`, and `&mut self` is exclusive.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len()) }
+    }
+}
+
+impl Drop for HeapFixedRange {
+    fn drop(&mut self) {
+        crate::debug::g15_trace(format_args!(
+            "HeapFixedRange drop {:#x}..{:#x}: restoring heap class {:#x}",
+            self.range.start,
+            self.range.end,
+            self.heap_prot.as_pte()
+        ));
+        if let Err(e) = self.vm.g15_reprot_range(self.range.clone(), self.heap_prot) {
+            // Keep the range reserved: handing it out with the fixed class
+            // would give a later heap object the wrong permissions.
+            pr_err!(
+                "HeapFixedRange: restoring {:#x}..{:#x} failed ({:?}); range stays reserved\n",
+                self.range.start,
+                self.range.end,
+                e
+            );
+            core::mem::forget(self.node.take());
+            return;
+        }
+        core::mem::drop(self.node.take());
+        crate::debug::g15_trace(format_args!(
+            "HeapFixedRange drop {:#x}..{:#x}: restored and released",
+            self.range.start,
+            self.range.end
+        ));
+    }
+}
+
 impl mm::AllocInner<HeapAllocationInner> for HeapAllocatorInner {
     fn drop_object(
         &mut self,
@@ -753,15 +1202,30 @@ impl HeapAllocator {
         })
     }
 
-    /// Add a new backing block of the given size to this heap.
+    /// Add a new backing block of the given size to this heap, at its top.
     ///
     /// If CPU mapping is enabled, this also adds a guard node to the range allocator to ensure that
     /// objects cannot straddle backing block boundaries, since we cannot easily create a contiguous
     /// CPU VA mapping for them. This can create some fragmentation. If CPU mapping is disabled, we
     /// skip the guard blocks, since the GPU view of the heap is always contiguous.
+    ///
+    /// The block never extends past the heap's range end: the G15 range-5
+    /// arenas are adjacent in one Vm, so a block (or its Vm guard page) past
+    /// the end would overlap the next arena's mappings. A block that would
+    /// leave less than a guard before the end takes the rest of the range
+    /// instead, and a block that ends exactly at the range end gets no guard,
+    /// neither the guard node nor the Vm guard page: no later block can
+    /// follow it, so no object can straddle it. ENOSPC if `size` does not
+    /// fit.
     #[inline(never)]
     fn add_block(&mut self, size: usize) -> Result {
-        let size_aligned = (size + mmu::UAT_PGSZ - 1) & !mmu::UAT_PGMSK;
+        let mut size_aligned = (size + mmu::UAT_PGSZ - 1) & !mmu::UAT_PGMSK;
+        let rest = self.range.end.saturating_sub(self.top);
+        let guard_size = if self.cpu_maps {
+            self.min_align.max(mmu::UAT_PGSZ) as u64
+        } else {
+            0
+        };
 
         mod_dev_dbg!(
             &self.dev,
@@ -771,31 +1235,49 @@ impl HeapAllocator {
             size_aligned,
         );
 
-        if self.top.saturating_add(size_aligned as u64) > self.range.end {
+        if size_aligned as u64 > rest {
             dev_err!(
                 self.dev.as_ref(),
-                "HeapAllocator[{}]::add_block: Exhausted VA space\n",
+                "HeapAllocator[{}]::add_block: Exhausted VA space: top={:#x} size={:#x} range end={:#x}\n",
                 &*self.name,
+                self.top,
+                size_aligned,
+                self.range.end,
             );
+            return Err(ENOSPC);
         }
+        if size_aligned as u64 + guard_size > rest {
+            size_aligned = rest as usize;
+        }
+        let guarded = self.cpu_maps && self.top + size_aligned as u64 != self.range.end;
+        crate::debug::g15_trace(format_args!(
+            "add_block[{:?}]: top {:#x} size {:#x} guarded {} prot {:#x}; gem object next",
+            &*self.name, self.top, size_aligned, guarded, self.prot.as_pte()
+        ));
 
         let mut obj = crate::gem::new_kernel_object(&self.dev, size_aligned)?;
+        crate::debug::g15_trace(format_args!("add_block: gem object made; map_at next"));
         if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
             obj.vmap()?.memset(0xde);
         }
 
         let gpu_ptr = self.top;
         let mapping = obj
-            .map_at(&self.vm, gpu_ptr, self.prot, self.cpu_maps)
+            .map_at(&self.vm, gpu_ptr, self.prot, guarded)
             .inspect_err(|err| {
                 dev_err!(
                     self.dev.as_ref(),
-                    "HeapAllocator[{}]::add_block: Failed to map at {:#x} ({:?})\n",
+                    "HeapAllocator[{}]::add_block: Failed to map {:#x}..{:#x} (Vm guard page {}, heap range {:#x}..{:#x}) ({:?})\n",
                     &*self.name,
                     gpu_ptr,
+                    gpu_ptr + size_aligned as u64,
+                    guarded,
+                    self.range.start,
+                    self.range.end,
                     err
                 );
             })?;
+        crate::debug::g15_trace(format_args!("add_block: map_at done; vmap next"));
 
         if self.cpu_maps {
             // Create virtual mapping here ahead of time so that the vmap() in
@@ -803,13 +1285,14 @@ impl HeapAllocator {
             // the mm lock is locked. mmu::Vm requires the opposite lock order.
             obj.vmap()?;
         }
+        crate::debug::g15_trace(format_args!("add_block: vmap done"));
 
         self.mm
             .with_inner(|inner| inner.backing_objects.reserve(1, GFP_KERNEL))?;
 
         let mut new_top = self.top + size_aligned as u64;
-        if self.cpu_maps {
-            let guard = self.min_align.max(mmu::UAT_PGSZ);
+        if guarded {
+            let guard = guard_size as usize;
             mod_dev_dbg!(
                 self.dev,
                 "HeapAllocator[{}]::add_block: Adding guard node {:#x}:{:#x}\n",
@@ -831,8 +1314,8 @@ impl HeapAllocator {
                         self.dev.as_ref(),
                         "HeapAllocator[{}]::add_block: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
                         &*self.name,
-                        guard,
                         new_top,
+                        guard,
                         a
                     );
                     return Err(EIO);
@@ -889,6 +1372,177 @@ impl HeapAllocator {
         })
     }
 
+    /// Log why `[va, end)` could not be reserved in this heap's range
+    /// allocator: the first page that is taken (bisected with probe
+    /// reservations, dropped at once), and whether it is a block guard.
+    fn report_busy(&mut self, va: u64, end: u64, err: Error) {
+        let pg = mmu::UAT_PGSZ as u64;
+        let pages = end.saturating_sub(va) / pg;
+        let dev = self.dev.clone();
+        let mut busy = |n: u64| {
+            let probe = HeapAllocationInner {
+                dev: dev.clone(),
+                ptr: None,
+                real_size: 0,
+            };
+            self.mm.reserve_node(probe, va, n * pg, 0).is_err()
+        };
+        let first = if pages > 0 && busy(pages) {
+            let (mut lo, mut hi) = (0, pages);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if busy(mid) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            Some(va + (hi - 1) * pg)
+        } else {
+            None
+        };
+        let guard = first.and_then(|p| {
+            self.guard_nodes
+                .iter()
+                .find(|g| g.start() <= p && p < g.start() + g.size())
+                .map(|g| g.start())
+        });
+        dev_err!(
+            self.dev.as_ref(),
+            "HeapAllocator[{}]::reserve_fixed: {:#x}..{:#x} busy ({:?}); first taken page {:x?}{}; top={:#x} range {:#x}..{:#x}\n",
+            &*self.name,
+            va,
+            end,
+            err,
+            first,
+            match (first, guard) {
+                (None, _) => "",
+                (Some(_), Some(_)) => " (block guard node)",
+                (Some(_), None) => " (heap object or fixed range)",
+            },
+            self.top,
+            self.range.start,
+            self.range.end,
+        );
+    }
+
+    /// Reserve `[va, va + size)` in this heap for a G15 fixed native mapping
+    /// with its own PTE class `prot` (I04 W8b).
+    ///
+    /// The range is reserved in the heap's range allocator, so the heap
+    /// never hands it out while the returned [`HeapFixedRange`] lives. The
+    /// backing is the heap's own block memory: a range above the mapped top
+    /// grows the heap to cover it (the block from the old top up to `va`
+    /// stays ordinary free heap memory), and a range below the top uses the
+    /// already mapped block. The range's PTEs are then rewritten in place to
+    /// `prot`; release restores the heap class before the range becomes
+    /// allocatable again.
+    ///
+    /// A range may end exactly at the heap's range end (a G15 section that
+    /// continues into the next arena): the block grown for it then has no
+    /// guard node and no Vm guard page ([`Self::add_block`]), so the next
+    /// arena's piece can be mapped right at that end.
+    ///
+    /// Objects the heap already handed out keep their addresses. EBUSY only
+    /// if the range overlaps a live object or a block guard (after one
+    /// garbage collection on `keep_garbage` heaps). EINVAL outside the heap,
+    /// when not UAT-page aligned, or when the heap has no CPU mapping.
+    pub(crate) fn reserve_fixed(
+        &mut self,
+        va: u64,
+        size: usize,
+        prot: mmu::Prot,
+    ) -> Result<HeapFixedRange> {
+        let page = mmu::UAT_PGSZ as u64;
+        let end = va.checked_add(size as u64).ok_or(EINVAL)?;
+        if size == 0
+            || va % page != 0
+            || size as u64 % page != 0
+            || va < self.range.start
+            || end > self.range.end
+            || !self.cpu_maps
+        {
+            return Err(EINVAL);
+        }
+        let hole = |dev: &AsahiDevRef| HeapAllocationInner {
+            dev: dev.clone(),
+            ptr: None,
+            // Zero: not counted as allocated (see drop_object).
+            real_size: 0,
+        };
+        let mut node = self.mm.reserve_node(hole(&self.dev), va, size as u64, 0);
+        if node.is_err() {
+            // A dropped object may still sit in the garbage list
+            // (keep_garbage heaps); its job retired before the drop.
+            let (count, _) = self.garbage();
+            if count != 0 {
+                self.collect_garbage(count);
+                node = self.mm.reserve_node(hole(&self.dev), va, size as u64, 0);
+            }
+        }
+        let node = match node {
+            Ok(node) => node,
+            Err(e) => {
+                self.report_busy(va, end, e);
+                return Err(EBUSY);
+            }
+        };
+        crate::debug::g15_stage(format_args!(
+            "reserve_fixed [{:?}] {:#x}..{:#x}: range reserved (top {:#x})",
+            &*self.name, va, end, self.top
+        ))?;
+        if end > self.top {
+            // A block ending below the range end ends in a reserved guard
+            // node, and one ending at the range end leaves no room above the
+            // top, so a range that starts below the top and ends above it
+            // already failed the reservation. Keep the check for clarity.
+            if va < self.top {
+                return Err(EBUSY);
+            }
+            self.add_block((end - self.top) as usize)?;
+            crate::debug::g15_stage(format_args!(
+                "reserve_fixed [{:?}] {:#x}..{:#x}: block added (top {:#x})",
+                &*self.name, va, end, self.top
+            ))?;
+        }
+        let idx = self.find_obj(va).map_err(|_| EBUSY)?;
+        let (obj_start, obj_size, p) = self.mm.with_inner(|inner| -> Result<_> {
+            let obj = &mut inner.backing_objects[idx];
+            Ok((obj.2, obj.0.size(), obj.0.vmap()?.as_mut_ptr() as *mut u8))
+        })?;
+        if obj_start > va || obj_start + (obj_size as u64) < end {
+            return Err(EBUSY);
+        }
+        // SAFETY: [va, end) lies inside this backing object, which the heap
+        // keeps mapped for its whole lifetime; `node` keeps the heap alive.
+        let ptr = NonNull::new(unsafe { p.add((va - obj_start) as usize) }).ok_or(EIO)?;
+        crate::debug::g15_stage(format_args!(
+            "reserve_fixed [{:?}] {:#x}..{:#x}: cpu ptr {:p} (block {:#x}+{:#x}); reprot next",
+            &*self.name, va, end, ptr.as_ptr(), obj_start, obj_size
+        ))?;
+        self.vm.g15_reprot_range(va..end, prot)?;
+        let fixed = HeapFixedRange {
+            vm: self.vm.clone(),
+            range: va..end,
+            heap_prot: self.prot,
+            ptr,
+            node: Some(node),
+        };
+        // A stop from here on drops `fixed`, which restores the heap class.
+        crate::debug::g15_stage(format_args!(
+            "reserve_fixed [{:?}] {:#x}..{:#x}: reprot to {:#x} applied; zeroing next",
+            &*self.name, va, end, prot.as_pte()
+        ))?;
+        // SAFETY: `ptr` is valid for `size` bytes (checked above) and nothing
+        // else references the reserved range.
+        unsafe { core::ptr::write_bytes(fixed.ptr.as_ptr(), 0, size) };
+        crate::debug::g15_stage(format_args!(
+            "reserve_fixed [{:?}] {:#x}..{:#x}: zeroed",
+            &*self.name, va, end
+        ))?;
+        Ok(fixed)
+    }
+
     fn alloc_inner(&mut self, size: usize, align: usize) -> Result<HeapAllocation> {
         if align != 0 && !align.is_power_of_two() {
             return Err(EINVAL);
@@ -909,6 +1563,10 @@ impl HeapAllocator {
             ptr: None,
             real_size: size,
         };
+        crate::debug::g15_trace(format_args!(
+            "alloc_inner[{:?}]: size {:#x} align {:#x} top {:#x} range {:#x}..{:#x}; mm insert next",
+            &*self.name, size_aligned, align, self.top, self.range.start, self.range.end
+        ));
 
         let mut node = match self.mm.insert_node_generic(
             inner,
@@ -919,15 +1577,22 @@ impl HeapAllocator {
         ) {
             Ok(a) => a,
             Err(a) => {
+                // G15 render windows fall back to the next window routinely.
+                if !self.name.to_bytes().starts_with(b"G15 render window") || crate::debug::g15_verbose() {
                 dev_err!(
                     &self.dev.as_ref(),
                     "HeapAllocator[{}]::new: Failed to insert node of size {:#x} / align {:#x}: {:?}\n",
                     &*self.name, size_aligned, align, a
                 );
+                }
                 return Err(a);
             }
         };
 
+        crate::debug::g15_trace(format_args!(
+            "alloc_inner: node {:#x}+{:#x}; accounting next",
+            node.start(), node.size()
+        ));
         self.mm.with_inner(|inner| inner.allocated += size);
 
         let mut new_object = false;
@@ -943,7 +1608,11 @@ impl HeapAllocator {
                     start
                 );
             }
-            let block_size = self.block_size.max((end - self.top) as usize);
+            // Never past the range end (add_block refuses that).
+            let block_size = self
+                .block_size
+                .max((end - self.top) as usize)
+                .min((self.range.end - self.top) as usize);
             self.add_block(block_size)?;
             new_object = true;
         }
@@ -972,6 +1641,9 @@ impl HeapAllocator {
                     }
                 })
             };
+            crate::debug::g15_trace(format_args!(
+                "alloc_inner: new block {}; backing vmap next", new_object
+            ));
             let (obj_start, obj_size, p) = self.mm.with_inner(|inner| -> Result<_> {
                 let idx = idx.unwrap_or(inner.backing_objects.len() - 1);
                 let obj = &mut inner.backing_objects[idx];
@@ -1018,13 +1690,16 @@ impl Allocator for HeapAllocator {
         let ret = self.alloc_inner(size, align);
 
         if ret.is_err() {
-            dev_warn!(
+            // G15 render windows fall back to the next window routinely.
+                if !self.name.to_bytes().starts_with(b"G15 render window") || crate::debug::g15_verbose() {
+                dev_warn!(
                 self.dev.as_ref(),
                 "HeapAllocator[{}]::alloc: Allocation of {:#x}({:#x}) size object failed\n",
                 &*self.name,
                 size,
                 align
             );
+                }
         }
         ret
     }

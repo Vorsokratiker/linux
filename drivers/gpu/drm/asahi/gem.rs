@@ -11,7 +11,6 @@ use kernel::{
     drm,
     drm::gem::{
         shmem,
-        shmem::VMap,
         BaseObject,
         DriverObject, //
     },
@@ -67,7 +66,7 @@ pub(crate) struct ObjectRef {
     /// The underlying GEM object reference
     pub(crate) gem: ARef<Object>,
     /// The kernel-side VMap of this object, if needed
-    vmap: Option<VMap<AsahiObject, u8>>,
+    vmap: Option<shmem::VMapOwned<AsahiObject>>,
 }
 
 crate::no_debug!(ObjectRef);
@@ -81,7 +80,7 @@ impl ObjectRef {
     }
 
     /// Return the `VMap` for this object, creating it if necessary.
-    pub(crate) fn vmap(&mut self) -> Result<shmem::VMapRef<'_, AsahiObject, u8>> {
+    pub(crate) fn vmap(&mut self) -> Result<shmem::VMapRef<'_, AsahiObject>> {
         if self.vmap.is_none() {
             self.vmap = Some(self.gem.owned_vmap()?);
         }

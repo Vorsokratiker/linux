@@ -352,6 +352,20 @@ impl<T: DriverObject> Object<T> {
     pub fn owned_vmap<const SIZE: usize>(&self) -> Result<VMapOwned<T, SIZE>> {
         self.make_vmap()
     }
+
+    /// Legacy (7.1) scatter-gather table access used by the Asahi G15 driver:
+    /// pins the pages and returns the object's cached table without a bound
+    /// device proof. The C free path releases the table with the object.
+    pub fn owned_sg_table(&self) -> Result<SGTable<T>> {
+        // SAFETY: drm_gem_shmem_get_pages_sgt is thread-safe and returns a valid
+        // sg_table pointer or an error pointer.
+        let sgt = from_err_ptr(unsafe { bindings::drm_gem_shmem_get_pages_sgt(self.as_raw_shmem()) })?;
+        Ok(SGTable {
+            // SAFETY: checked above that `sgt` is not an error pointer.
+            sgt: NonNull::from(unsafe { scatterlist::SGTable::from_raw(sgt) }),
+            _owner: self.into(),
+        })
+    }
 }
 
 impl<T: DriverObject> Deref for Object<T> {
@@ -446,6 +460,26 @@ where
 /// An alias type for a reference to a shmem-based GEM object's VMap.
 pub type VMapRef<'a, D, const SIZE: usize = 0> = VMap<D, &'a Object<D>, SIZE>;
 
+/// Owned reference to an object's scatter-gather table (legacy 7.1 API).
+pub struct SGTable<T: DriverObject> {
+    sgt: NonNull<scatterlist::SGTable>,
+    _owner: ARef<Object<T>>,
+}
+
+// SAFETY: the table is immutable and kept alive by the owned object reference.
+unsafe impl<T: DriverObject> Send for SGTable<T> {}
+// SAFETY: as above.
+unsafe impl<T: DriverObject> Sync for SGTable<T> {}
+
+impl<T: DriverObject> Deref for SGTable<T> {
+    type Target = scatterlist::SGTable;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: valid for the lifetime of `_owner`.
+        unsafe { self.sgt.as_ref() }
+    }
+}
+
 /// An alias type for an owned reference to a shmem-based GEM object's VMap.
 pub type VMapOwned<D, const SIZE: usize = 0> = VMap<D, ARef<Object<D>>, SIZE>;
 
@@ -458,6 +492,31 @@ where
     #[inline]
     pub fn owner(&self) -> &Object<D> {
         &self.owner
+    }
+
+    /// Raw kernel address of the mapping (legacy 7.1 API).
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut c_void {
+        self.addr
+    }
+
+    /// Legacy 7.1 byte view of the whole mapping.
+    pub fn get(&self) -> crate::iosys_map::IoSysMapRef<'_, u8> {
+        // SAFETY: `addr` is a valid system-memory vmap of the whole object.
+        let map = unsafe {
+            crate::iosys_map::RawIoSysMap::from_raw(bindings::iosys_map {
+                is_iomem: false,
+                __bindgen_anon_1: bindings::iosys_map__bindgen_ty_1 { vaddr: self.addr },
+            })
+        };
+        // SAFETY: the map covers `owner.size()` bytes while `self` lives.
+        unsafe { crate::iosys_map::IoSysMapRef::new(map, self.owner.size()) }
+    }
+
+    /// Fill the whole mapping with `value` (legacy 7.1 API).
+    pub fn memset(&self, value: u8) {
+        // SAFETY: the mapping covers the whole object while `self` lives.
+        unsafe { ptr::write_bytes(self.addr.cast::<u8>(), value, self.owner.size()) };
     }
 }
 

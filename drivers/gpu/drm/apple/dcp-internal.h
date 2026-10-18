@@ -128,6 +128,8 @@ struct apple_dcp {
 
 	/* DCP has crashed */
 	bool crashed;
+	/* panel blanked by a soft power-off, DCP still powered (14.7, see dcp_soft_poweroff) */
+	bool soft_off;
 
 	DECLARE_BITMAP(iomfb_surfaces, DCP_MAX_PLANES);
 
@@ -272,5 +274,7 @@ int dcp_backlight_update(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
 
 #define DCP_AUDIO_MAX_CHANS 15
+
+extern bool dcp_soft_poweroff;
 
 #endif /* __APPLE_DCP_INTERNAL_H__ */

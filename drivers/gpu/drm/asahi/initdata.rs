@@ -16,6 +16,7 @@ use crate::fw::initdata::*;
 use crate::fw::types::*;
 use crate::module_parameters;
 use crate::{
+    alloc,
     driver::AsahiDevice,
     gem,
     gpu,
@@ -29,9 +30,120 @@ use kernel::error::{
 use kernel::macros::versions;
 use kernel::prelude::*;
 use kernel::try_init;
+use kernel::{new_mutex, sync::Arc};
 
 use ::pin_init;
 use ::pin_init::Init;
+
+include!("j613_hwdata_a_static.rs");
+include!("j613_hwdata_b_power.rs");
+
+
+/// Provenance: these bytes were observed on one J613 with the macOS 14.7 GPU
+/// firmware (the only machine and firmware the G15 path starts on).
+///
+/// Exact q4 +0x0a5..+0x26e bytes captured before the successful early
+/// write1337 submission on this J613. The SHA-256 of the returned byte array
+/// is a48e3e5fe370404984bdef3bca9ef4103dd3fa0a742e7736255468dba3794699.
+/// The repeated masks cover the same 10-USC topology used by this machine.
+fn g15_j613_q4_pad_0a5() -> Pad<0x1ca> {
+    let mut data = [0u8; 0x1ca];
+
+    data[0x0f3..0x113].fill(0xff);
+    data[0x115] = 0x08;
+    for offset in [0x11b, 0x11f, 0x123, 0x127] {
+        data[offset..offset + 3].copy_from_slice(&[0xff, 0xff, 0x3f]);
+    }
+    data[0x141] = 0x3f;
+
+    data[0x16a] = 0x20;
+    data[0x16b..0x18b].fill(0xff);
+    for i in 0..16 {
+        data[0x18b + i * 2..0x18d + i * 2].copy_from_slice(&[0x07, 0x0f]);
+    }
+    for i in 0..7 {
+        data[0x1ab + i * 4..0x1af + i * 4]
+            .copy_from_slice(&[0xff, 0xff, 0xff, 0x03]);
+    }
+    data[0x1c7..0x1ca].fill(0xff);
+
+    Pad::new(data)
+}
+
+/// q4 +0x270..+0x7a7: the rest of curve 1's t3 table, then curve 2 and its
+/// trailer from +0x450. The remaining bytes through +0x7a7 are zero in the
+/// native pre-publication image.
+fn g15_q4_pad_270(curve: &G15Curve) -> Pad<0x538> {
+    let mut data = [0u8; 0x538];
+    let mut put = |off: usize, bytes: &[u8]| data[off..off + bytes.len()].copy_from_slice(bytes);
+
+    for i in 0..0x78 {
+        put(i * 4, &0x03ff_ffffu32.to_le_bytes());
+    }
+    put(0x1e0, &G15_CURVE2_HEADER.to_le_bytes());
+    for i in 0..16 {
+        put(0x1e8 + i * 2, &curve.t1[i].to_le_bytes());
+        put(0x208 + i * 2, &curve.t2[i].to_le_bytes());
+    }
+    for (row, words) in curve.t3.iter().enumerate() {
+        for (i, word) in words.iter().enumerate() {
+            put(0x228 + row * 0x40 + i * 4, &word.to_le_bytes());
+        }
+    }
+    // Curve 2 trailer: two zero words, then 0xc00000 (meaning unknown).
+    put(0x430, &0x00c0_0000u32.to_le_bytes());
+
+    Pad::new(data)
+}
+
+/// G15 curve-2 header, as in HwDataA DPE +0x384 and q4 +0x450.
+const G15_CURVE2_HEADER: u64 = 0xa000_0000_0000_0017;
+
+/// Power-model curve 2 (t1, t2, t3) from the static curve constants and the
+/// ADT performance states, in the HwDataShared2Curve layout used by both the
+/// G15 HwDataA DPE block and q4. Rows with a zero t3 scale keep the fill.
+#[derive(Clone, Copy)]
+struct G15Curve {
+    t1: [u16; 16],
+    t2: [i16; 16],
+    t3: [[u32; 16]; 8],
+}
+
+fn g15_curve2(cfg: &'static hw::HwConfig, pwr: &hw::PwrConfig) -> Result<G15Curve> {
+    let curve_cfg = cfg.shared2_curves.as_ref().ok_or(EINVAL)?;
+    let states = &pwr.perf_states;
+    if states.len() > 16
+        || curve_cfg.t2.len() != states.len()
+        || curve_cfg.t3_coefs.len() != states.len()
+        || curve_cfg.t3_scales.len() > 8
+    {
+        return Err(EINVAL);
+    }
+    let mut curve = G15Curve {
+        t1: [0xffff; 16],
+        t2: [curve_cfg.t2[0]; 16],
+        t3: [[0x3ff_ffff; 16]; 8],
+    };
+    curve.t2[..curve_cfg.t2.len()].copy_from_slice(curve_cfg.t2);
+    for (i, ps) in states.iter().enumerate() {
+        let coef = curve_cfg.t3_coefs[i] as u64;
+        if coef == 0 {
+            continue;
+        }
+        let f_khz = (ps.freq_hz / 1000) as u64;
+        let v_max = ps.max_volt_mv() as u64;
+        curve.t1[i] = (1_000_000_000 * curve_cfg.t1_coef as u64 / (f_khz * v_max)).try_into()?;
+        for (row, scale) in curve_cfg.t3_scales.iter().enumerate() {
+            if *scale != 0 {
+                curve.t3[row][i] =
+                    (coef * 1_000_000_100 * *scale as u64 / (f_khz * v_max * 6)).try_into()?;
+            }
+        }
+    }
+    let t1_fill = curve.t1[0];
+    curve.t1[states.len()..].fill(t1_fill);
+    Ok(curve)
+}
 
 /// Builder helper for the global GPU InitData.
 #[versions(AGX)]
@@ -40,6 +152,7 @@ pub(crate) struct InitDataBuilder<'a> {
     alloc: &'a mut gpu::KernelAllocators,
     cfg: &'static hw::HwConfig,
     dyncfg: &'a hw::DynConfig,
+    g15_shared_bank1: Option<mmu::G15SharedBank1>,
 }
 
 #[versions(AGX)]
@@ -50,12 +163,14 @@ impl<'a> InitDataBuilder::ver<'a> {
         alloc: &'a mut gpu::KernelAllocators,
         cfg: &'static hw::HwConfig,
         dyncfg: &'a hw::DynConfig,
+        g15_shared_bank1: Option<mmu::G15SharedBank1>,
     ) -> InitDataBuilder::ver<'a> {
         InitDataBuilder::ver {
             dev,
             alloc,
             cfg,
             dyncfg,
+            g15_shared_bank1,
         }
     }
 
@@ -211,9 +326,75 @@ impl<'a> InitDataBuilder::ver<'a> {
         })
     }
 
+    /// Construct the exact J615/C0 G15 HwDataA pre-tail at +0x3a9c.
+    ///
+    /// The DPE/PPT dynamic patch count is zero on this path. The trailing
+    /// +0x4188 block is the separately populated G15G DPE leakage-update image
+    /// reconstructed exactly by E056.
+    fn g15_hwdata_a_pretail(curve: G15Curve) -> impl Init<raw::G15HwDataAPreTail> {
+        pin_init::init_zeroed::<raw::G15HwDataAPreTail>().chain(move |ret| {
+            const Q_BANK: u64 = 0x03ff_ffff_03ff_ffff;
+            const Q_3FFFFF: u64 = 0x003f_ffff_003f_ffff;
+            const Q_0F07: u64 = 0x0f07_0f07_0f07_0f07;
+
+            ret.constant_008 = F32::from_bits(0x40a0_0000); // 5.0f
+
+            let dpe = &mut ret.dpe_00c;
+            for v in dpe.all_ones_0cc.iter_mut() {
+                *v = U64(u64::MAX);
+            }
+            dpe.bootstrap_0ec = U64(0x0000_0000_0008_0000);
+            for v in dpe.q_3fffff_0f4.iter_mut() {
+                *v = U64(Q_3FFFFF);
+            }
+            dpe.literal_114 = U64(0x003f_0000_0000_0000);
+            dpe.literal_13c = U64(0x2000_0000_0000_0000);
+            for v in dpe.all_ones_144.iter_mut() {
+                *v = U64(u64::MAX);
+            }
+            for v in dpe.q_0f07_164.iter_mut() {
+                *v = U64(Q_0F07);
+            }
+            for v in dpe.bank1_184.iter_mut() {
+                *v = U64(Q_BANK);
+            }
+            dpe.special_384 = U64(G15_CURVE2_HEADER);
+            let pack16 = |v: &[u16]| v.iter().rev().fold(0u64, |acc, x| acc << 16 | *x as u64);
+            for (k, v) in dpe.all_ones_38c.iter_mut().enumerate() {
+                *v = U64(pack16(&curve.t1[k * 4..k * 4 + 4]));
+            }
+            let t2 = curve.t2.map(|x| x as u16);
+            for (k, v) in dpe.q_0f07_3ac.iter_mut().enumerate() {
+                *v = U64(pack16(&t2[k * 4..k * 4 + 4]));
+            }
+            for (k, v) in dpe.bank2_3cc.iter_mut().enumerate() {
+                let (row, i) = (k * 2 / 16, k * 2 % 16);
+                *v = U64(curve.t3[row][i] as u64 | (curve.t3[row][i + 1] as u64) << 32);
+            }
+            dpe.control_5d4 = U64(0x0000_0000_00c0_0000);
+
+            let leak = &mut ret.dpe_leakage_6ec;
+            leak.value_000 = 0;
+            leak.value_004 = 1;
+            leak.value_008 = U64(0x0000_0005_0000_01f4);
+            leak.value_010 = U64(0x0000_30d4_0000_30d4);
+            leak.value_018 = U64(0x0000_30d4_0000_30d4);
+            leak.value_020 = U64(0x0000_0bb8_0000_30d4);
+            leak.value_028 = U64(0x0000_0bb8_0000_0bb8);
+            leak.value_030 = U64(0x0000_30d4_0000_30d4);
+            leak.value_038 = U64(0x0000_30d4_0000_30d4);
+            leak.value_040 = U64(0x0000_30d4_0000_30d4);
+            leak.value_048 = U64(0x0000_30d4_0000_30d4);
+            leak.value_050 = 1;
+            Ok(())
+        })
+    }
+
     /// Create the HwDataA structure. This mostly contains power-related configuration.
     fn hwdata_a(&mut self) -> Result<GpuObject<HwDataA::ver>> {
         let pwr = &self.dyncfg.pwr;
+        #[ver(G == G15)]
+        let g15_curve = g15_curve2(self.cfg, pwr)?;
         let period_ms = pwr.power_sample_period;
         let period_s = F32::from(period_ms) / f32!(1000.0);
         let ppm_filter_tc_periods = pwr.ppm_filter_time_constant_ms / period_ms;
@@ -364,7 +545,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                     avg_power_filter_tc_clks: avg_power_filter_tc_ms_rounded * base_clock_khz,
                     max_pstate_scaled_14: max_ps_scaled,
                     t81xx_data <- Self::t81xx_data(cfg, dyncfg),
-                    #[ver(V >= V13_0B4)]
+                    #[ver(V >= V13_0B4 && G != G15)]
                     unk_e10_0 <- {
                         let filter_a = f32!(1.0) / pwr.se_filter_time_constant.into();
                         let filter_1_a = f32!(1.0) / pwr.se_filter_time_constant_1.into();
@@ -411,38 +592,135 @@ impl<'a> InitDataBuilder::ver<'a> {
                             ..Zeroable::init_zeroed()
                         })
                     },
+                    #[ver(G == G15)]
+                    unk_e10_0 <- {
+                        let filter_a = f32!(1.0) / pwr.se_filter_time_constant.into();
+                        let filter_1_a = f32!(1.0) / pwr.se_filter_time_constant_1.into();
+                        try_init!(raw::HwDataA130ExtraG15 {
+                            unk_40: 50,
+                            unk_44: 0x1,
+                            gpu_se_filter_a_neg: f32!(1.0) - filter_a,
+                            gpu_se_filter_1_a_neg: f32!(1.0) - filter_1_a,
+                            gpu_se_filter_a: filter_a,
+                            gpu_se_filter_1_a: filter_1_a,
+                            gpu_se_ki_dt: pwr.se_ki * period_s,
+                            gpu_se_ki_1_dt: pwr.se_ki_1 * period_s,
+                            unk_68: f32!(65536.0),
+                            gpu_se_kp: pwr.se_kp,
+                            gpu_se_kp_1: pwr.se_kp_1,
+                            unk_78: 100,
+                            max_pstate_scaled_1: max_ps_scaled,
+                            unk_80: 100,
+                            unk_88: f32!(8000.0),
+                            unk_8c: 1400,
+                            gpu_se_filter_time_constant_ms: pwr.se_filter_time_constant * period_ms,
+                            gpu_se_filter_time_constant_1_ms: pwr.se_filter_time_constant_1
+                                * period_ms,
+                            gpu_se_filter_time_constant_clks: U64((pwr.se_filter_time_constant
+                                * clocks_per_period_coarse)
+                                .into()),
+                            gpu_se_filter_time_constant_1_clks: U64((pwr
+                                .se_filter_time_constant_1
+                                * clocks_per_period_coarse)
+                                .into()),
+                            unk_b0: f32!(65536.0),
+                            unk_d8: 8000,
+                            unk_dc: 4,
+                            gpu_se_inactive_threshold: pwr.se_inactive_threshold,
+                            gpu_se_engagement_criteria: pwr.se_engagement_criteria,
+                            unk_e8: 2,
+                            unk_ec: 4,
+                            gpu_se_reset_criteria: pwr.se_reset_criteria,
+                            unk_11c: f32!(65536.0),
+                            pwr_min_duty_cycle: pwr.pwr_min_duty_cycle,
+                            max_pstate_scaled_2: max_ps_scaled,
+                            ..Zeroable::init_zeroed()
+                        })
+                    },
+                    // G15 only programs the primary FastDie mask at HwDataA
+                    // +0x8ac. The generated second copy at +0x1278 remains
+                    // zero from the allocation clear; older generations clone
+                    // the configured mask here.
+                    #[ver(G != G15)]
                     fast_die0_sensor_mask_2: U64(cfg.fast_sensor_mask[0]),
+                    #[ver(G == G15)]
+                    fast_die0_sensor_mask_2: U64(0),
                     #[ver(G >= G14X)]
                     fast_die1_sensor_mask_2: U64(cfg.fast_sensor_mask[1]),
                     unk_e24: cfg.da.unk_e24,
+                    #[ver(G != G15)]
                     unk_e28: 1,
+                    #[ver(G == G15)]
+                    g15_sochot_sensor_mask_1288: U64(cfg.fast_sensor_mask[0]),
+                    #[ver(G == G15)]
+                    g15_sochot_constant_1290: 0x7d,
+                    #[ver(G == G15)]
+                    g15_sochot_control_bit_1294: 1,
                     fast_die0_sensor_mask_alt: U64(cfg.fast_sensor_mask_alt[0]),
                     #[ver(G >= G14X)]
                     fast_die1_sensor_mask_alt: U64(cfg.fast_sensor_mask_alt[1]),
                     #[ver(V < V13_0B4)]
                     fast_die0_sensor_present: U64(cfg.fast_die0_sensor_present as u64),
+                    #[ver(G != G15)]
                     unk_163c: 1,
                     unk_3644: 0,
+                    #[ver(G != G15)]
                     hws1 <- Self::hw_shared1(cfg),
+                    #[ver(G != G15)]
                     hws2 <- Self::hw_shared2(cfg, dyncfg),
+                    #[ver(G != G15)]
                     hws3 <- Self::hw_shared3(cfg),
+                    #[ver(G != G15)]
                     unk_3ce8: 1,
+                    #[ver(G == G15)]
+                    g15_pretail_3a9c <- Self::g15_hwdata_a_pretail(g15_curve),
                     ..Zeroable::init_zeroed()
                 })
                 .chain(|raw| {
-                    for i in 0..self.dyncfg.pwr.perf_states.len() {
+                    #[ver(G == G15)]
+                    {
+                        // T8122 MTR sensor topology. Apple's MtrPolynomGFX
+                        // records select sensors 3, 6, 8, 9, 11 and 14, so
+                        // HwDataA +0x1a98 (unk_1640 +0x04) holds the bitmap
+                        // 0x4b48. Firmware's MTR alarm handler treats a zero
+                        // bitmap as fatal.
+                        //
+                        // Native J613 (capture 6) sets the word at +0x1aa0 to 1
+                        // and leaves the 0x78-byte sensor records from +0x1aa4
+                        // zero, although its ADT carries mtr-polynom-fuse-agx.
+                        // J615 instead wrote four polynomial words per sensor
+                        // with +0x1aa0 zero. What selects between the two is not
+                        // known; this driver only runs on J613 (see probe).
+                        const G15_MTR_SENSOR_MASK: u64 = 0x4b48;
+                        (*raw.unk_1640)[0x04..0x0c].copy_from_slice(&G15_MTR_SENSOR_MASK.to_le_bytes());
+                        (*raw.unk_1640)[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+
+                        let tail = &mut raw.g15_tail_421c;
+                        tail.unk_4298 = 1;
+                        tail.unk_429c = 1;
+                        for (i, coef) in pwr.core_leak_coef.iter().enumerate() {
+                            tail.core_leak_coef[i] = *coef;
+                        }
+                        for (i, coef) in pwr.sram_leak_coef.iter().enumerate() {
+                            tail.sram_leak_coef[i] = *coef;
+                        }
+                    }
+
+                    for i in 0..pwr.fw_pstate_count() {
                         raw.sram_k[i] = self.cfg.sram_k;
                     }
 
+                    #[ver(G != G15)]
                     for (i, coef) in pwr.core_leak_coef.iter().enumerate() {
                         raw.core_leak_coef[i] = *coef;
                     }
 
+                    #[ver(G != G15)]
                     for (i, coef) in pwr.sram_leak_coef.iter().enumerate() {
                         raw.sram_leak_coef[i] = *coef;
                     }
 
-                    #[ver(V >= V13_0B4)]
+                    #[ver(V >= V13_0B4 && G != G15)]
                     if let Some(csafr) = pwr.csafr.as_ref() {
                         for (i, coef) in csafr.leak_coef_afr.iter().enumerate() {
                             raw.aux_leak_coef.cs_1[i] = *coef;
@@ -478,7 +756,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                         raw.power_zones[i].unk_10 = 1320000000;
                     }
 
-                    #[ver(V >= V13_0B4 && G >= G14X)]
+                    #[ver(V >= V13_0B4 && G >= G14X && G != G15)]
                     for (i, j) in raw.hws2.g14.curve2.t1.iter().enumerate() {
                         raw.unk_hws2[i] = if *j == 0xffff { 0 } else { j / 2 };
                     }
@@ -538,11 +816,24 @@ impl<'a> InitDataBuilder::ver<'a> {
                     // Unknown page
                     //unk_30: U64(0x6f_ffff8000),
                     unk_30: U64(mmu::IOVA_UNK_PAGE),
+                    #[ver(G != G15)]
                     timestamp_area_base: U64(gpu::IOVA_KERN_TIMESTAMP_RANGE.start),
+                    #[ver(G == G15)]
+                    // On G15 this inherited field lands at exact HwDataB +0x28.
+                    // Apple writes convertGPUVAToFWVA(0xfffffc2011800000) here;
+                    // ChinookV9's conversion is identity (eGartRange 11 base).
+                    timestamp_area_base: U64(0xffff_fc20_1180_0000),
                     // TODO: yuv matrices
                     chip_id: cfg.chip_id,
                     unk_454: cfg.db.unk_454,
+                    #[ver(G != G15)]
                     unk_458: 0x1,
+                    #[ver(G == G15)]
+                    // Exact J615/G15G chip-info revision-low word at HwDataB +0xa30.
+                    unk_458: 0x0,
+                    #[ver(G == G15)]
+                    // Exact J615/G15G process-node word at HwDataB +0xa34.
+                    unk_45c: 0x4,
                     unk_460: 0x1,
                     unk_464: 0x1,
                     unk_468: 0x1,
@@ -550,7 +841,12 @@ impl<'a> InitDataBuilder::ver<'a> {
                     unk_484: 0x1,
                     unk_48c: 0x1,
                     base_clock_khz: cfg.base_clock_hz / 1000,
+                    #[ver(G != G15)]
                     power_sample_period: dyncfg.pwr.power_sample_period,
+                    #[ver(G == G15)]
+                    // Exact J615 production path: `model-slow` is absent from
+                    // Apple's ADT, so AGXFirmware writes 1 to HwDataB +0xa6c.
+                    power_sample_period: 1,
                     unk_49c: 0x1,
                     unk_4a0: 0x1,
                     unk_4a4: 0x1,
@@ -563,11 +859,13 @@ impl<'a> InitDataBuilder::ver<'a> {
                     unk_534: cfg.db.unk_534,
                     num_frags: dyncfg.id.num_frags * dyncfg.id.num_clusters,
                     unk_554: 0x1,
+                    #[ver(G == G15)]
+                    g15_uat_mode_b40: 1,
                     uat_ttb_base: U64(dyncfg.uat_ttb_base),
                     gpu_core_id: cfg.gpu_core as u32,
                     gpu_rev_id: dyncfg.id.gpu_rev_id as u32,
                     num_cores: dyncfg.id.num_cores * dyncfg.id.num_clusters,
-                    max_pstate: dyncfg.pwr.perf_states.len() as u32 - 1,
+                    max_pstate: dyncfg.pwr.perf_max_pstate,
                     #[ver(V < V13_0B4)]
                     num_pstates: dyncfg.pwr.perf_states.len() as u32,
                     #[ver(V < V13_0B4)]
@@ -579,24 +877,61 @@ impl<'a> InitDataBuilder::ver<'a> {
                     #[ver(V < V13_0B4)]
                     unk_ac0: 0x1020,
 
-                    #[ver(V >= V13_0B4)]
+                    #[ver(G == G15)]
+                    unk_4f8: 1,
+                    #[ver(V >= V13_0B4 && G != G15)]
                     unk_ae4: Array::new([0x0, 0x3, 0x7, 0x7]),
                     #[ver(V < V13_0B4)]
                     unk_ae4: Array::new([0x0, 0xf, 0x3f, 0x3f]),
+                    #[ver(G != G15)]
                     unk_b10: 0x1,
+                    #[ver(G != G15)]
                     timer_offset: U64(0),
+                    #[ver(G == G15)]
+                    g15_tail_1794: raw::G15HwDataBTail {
+                        unk_17b8: 4,
+                        unk_ae4: Array::new([0x0, 0x3, 0x7, 0x7]),
+                        unk_b10: 0x1,
+                        ..Default::default()
+                    },
+                    #[ver(G != G15)]
                     unk_b24: 0x1,
+                    #[ver(G != G15)]
                     unk_b28: 0x1,
+                    #[ver(G != G15)]
                     unk_b2c: 0x1,
+                    #[ver(G != G15)]
                     unk_b30: cfg.db.unk_b30,
-                    #[ver(V >= V13_0B4)]
+                    #[ver(V >= V13_0B4 && G != G15)]
                     unk_b38_0: 1,
-                    #[ver(V >= V13_0B4)]
+                    #[ver(V >= V13_0B4 && G != G15)]
                     unk_b38_4: 1,
+                    #[ver(G != G15)]
                     unk_b38: Array::new([0xffffffff; 12]),
-                    #[ver(V >= V13_0B4 && V < V13_3)]
+                    #[ver(G == G15)]
+                    // Exact final J615/G15G image produced by Apple's
+                    // initFirmwareData() immediately before bootFirmware().
+                    g15_startup_17ec: raw::G15HwDataBStartup {
+                        zero_17ec: Array::new([0; 2]),
+                        flag_17f4: 1,
+                        one_17f8: 1,
+                        one_17fc: 1,
+                        flag_1800: 1,
+                        zero_1804: 0,
+                        one_1808: 1,
+                        one_180c: 1,
+                        flag_1810: 1,
+                        zero_1814: 0,
+                        sentinels_1818: Array::new([0xffff_ffff; 12]),
+                        zero_1848: 0,
+                        zero_184c: Array::new([0; 2]),
+                        zero_1854: 0,
+                        flag_1858: 1,
+                        zero_185c: 0,
+                    },
+                    #[ver(V >= V13_0B4 && V < V13_3 && G != G15)]
                     unk_c3c: 0x19,
-                    #[ver(V >= V13_3)]
+                    #[ver(V >= V13_3 && G != G15)]
                     unk_c3c: 0x1a,
                     ..Zeroable::init_zeroed()
                 })
@@ -606,12 +941,16 @@ impl<'a> InitDataBuilder::ver<'a> {
                         raw.unk_arr_0[i] = i as u32;
                     }
 
-                    let base_ps = self.dyncfg.pwr.perf_base_pstate as usize;
-                    let max_ps = self.dyncfg.pwr.perf_max_pstate as usize;
-                    let base_freq = self.dyncfg.pwr.perf_states[base_ps].freq_hz;
-                    let max_freq = self.dyncfg.pwr.perf_states[max_ps].freq_hz;
+                    let pwr = &self.dyncfg.pwr;
+                    let base_ps = pwr.perf_base_pstate as usize;
+                    let max_ps = pwr.perf_max_pstate as usize;
+                    let base_freq = pwr.fw_pstate(base_ps).freq_hz;
+                    let max_freq = pwr.fw_pstate(max_ps).freq_hz;
 
-                    for (i, ps) in self.dyncfg.pwr.perf_states.iter().enumerate() {
+                    // G15 indexes these tables by voltage level (highest ADT
+                    // state of each level); other generations by ADT state.
+                    for i in 0..pwr.fw_pstate_count() {
+                        let ps = pwr.fw_pstate(i);
                         raw.frequencies[i] = ps.freq_hz / 1000000;
                         for (j, mv) in ps.volt_mv.iter().enumerate() {
                             let sram_mv = (*mv).max(self.dyncfg.pwr.min_sram_microvolt / 1000);
@@ -629,6 +968,25 @@ impl<'a> InitDataBuilder::ver<'a> {
                         } else {
                             0
                         };
+                    }
+
+                    #[ver(G == G15)]
+                    {
+                        let min_sram_mv = pwr.min_sram_microvolt / 1000;
+                        let low = &mut raw.g15_low_ps;
+                        low.max_pstate = pwr.perf_max_pstate;
+                        for (i, level) in pwr.levels.iter().enumerate() {
+                            let lo = &pwr.perf_states[level.lo];
+                            raw.low_frequencies[i] = lo.freq_hz / 1_000_000;
+                            raw.unk_arr_0[i] = level.hi as u32;
+                            raw.unk_arr_0[16 + i] = level.lo as u32;
+                            low.frequencies[i] = lo.freq_hz / 1_000_000;
+                            low.voltages[i][0] = lo.max_volt_mv();
+                            low.voltages_sram[i][0] = lo.max_volt_mv().max(min_sram_mv);
+                        }
+                        for i in pwr.levels.len()..16 {
+                            raw.unk_arr_0[i] = 0;
+                        }
                     }
 
                     #[ver(V >= V13_0B4)]
@@ -660,6 +1018,41 @@ impl<'a> InitDataBuilder::ver<'a> {
                     #[ver(G == G14X)]
                     if dyncfg.id.gpu_rev_id == hw::GpuRevisionID::B1 {
                         raw.gpu_rev_id = hw::GpuRevisionID::B0 as u32;
+                    }
+
+                    // The G15 lower config block (+0xa50..+0xb34) inherits
+                    // the legacy layout and differs from all 481 native J613
+                    // images (several words one slot early, the power sample
+                    // period missing). Native HwDataB +0xa50..+0xb34
+                    // split-tested (modes 2, 6-17): none moves the per-tile
+                    // cliff. +0xa58=1 suppresses a firmware cache-cleanup walk
+                    // Linux needs (fail-stop); +0xa5c only gates trace event
+                    // 0x2f; pairs a50/a54, a60/a64, ae0/ae4 negative.
+                    //
+                    // +0xa74 = 0, as in every native image. The legacy layout
+                    // puts a 1 there. Firmware imports it to internal +0x92c
+                    // as a divisor: nonzero, it raises agx_power event 0x4000
+                    // (case 14), which reads RGX +0x1138/+0x113c and takes an
+                    // access-fault SError when the GPU has just powered down
+                    // (the sustained-load firmware crash).
+                    #[ver(G == G15)]
+                    {
+                        let base = raw as *mut raw::HwDataB::ver as *mut u8;
+                        // SAFETY: +0xa74 is inside HwDataB (the struct ends
+                        // past +0xb58, pinned above).
+                        unsafe { (base.add(0xa74) as *mut u32).write_unaligned(0) };
+                        // G2 (`g15_hwdatab_ae=1`): the native pair +0xae0 = 0,
+                        // +0xae4 = 0x31. Firmware copies +0xae0 to global
+                        // 0x10f1f0; nonzero, it ORs RGX 0x12020 bit 42 at every
+                        // power-on (native: clear). Old mode 15 set the same
+                        // pair but never read 0x12020; probe 17 checks it.
+                        if *crate::module_parameters::g15_hwdatab_ae.value() == 1 {
+                            // SAFETY: both inside HwDataB, as above.
+                            unsafe {
+                                (base.add(0xae0) as *mut u32).write_unaligned(0);
+                                (base.add(0xae4) as *mut u32).write_unaligned(0x31);
+                            }
+                        }
                     }
 
                     if !dyncfg.hw_data_b.is_empty() {
@@ -881,6 +1274,48 @@ impl<'a> InitDataBuilder::ver<'a> {
                             comp: alloc.private.new_default::<GpuStatsComp>()?,
                         })
                     },
+                    #[ver(G == G15)]
+                    // Exact 0x88-byte persistent firmware time/activity
+                    // snapshot. Zero marker means first use; firmware then
+                    // owns the save/restore contents.
+                    g15_persistent_time: alloc.private.new_default::<G15FirmwareTimeState>()?,
+                    #[ver(G == G15)]
+                    // Exact Apple 0x60-byte firmware control/state block.
+                    g15_control_state: alloc.private.new_default::<G15ControlState>()?,
+                    #[ver(G == G15)]
+                    g15_stats_vtx: alloc.private.new_default::<G15StatsVtx>()?,
+                    #[ver(G == G15)]
+                    g15_stats_frag: alloc.private.new_object(
+                        Default::default(),
+                        |_inner| raw::G15StatsFrag {
+                            pad_000: Default::default(),
+                            cur_stamp_id: -1,
+                            pad_c1c: Default::default(),
+                            unk_id: -1,
+                            pad_c34: Default::default(),
+                        },
+                    )?,
+                    #[ver(G == G15)]
+                    g15_stats_comp: alloc.private.new_default::<G15StatsComp>()?,
+                    #[ver(G == G15)]
+                    // Apple exposes these as named GPU/FW hardware mappings.
+                    // Firmware proves 256 x 0x10 PB records and 256 x 0x20 UMA
+                    // records. The GPU-shared allocator gives both GPU and FW
+                    // read/write access, matching the observed ownership.
+                    g15_pb_desc_table: alloc
+                        .gpu
+                        .array_empty::<raw::G15PBDescriptor>(0x100)?,
+                    #[ver(G == G15)]
+                    g15_uma_page_pool_desc_table: alloc
+                        .gpu
+                        .array_empty::<raw::G15UMAPagePoolDescriptor>(0x100)?,
+                    #[ver(G == G15)]
+                    // G15 HWDS-ID firmware state is exactly 256 x 8 bytes.
+                    // Apple zeroes the full 0x800-byte mapping before boot;
+                    // firmware reads/writes both u32 words in each entry.
+                    g15_hwds_counters: alloc
+                        .shared
+                        .array_empty::<raw::G15HWDSCounterEntry>(0x100)?,
 
                     hwdata_a: hwa,
                     unkptr_190: alloc.private.array_empty_tagged(0x80, b"I190")?,
@@ -898,47 +1333,163 @@ impl<'a> InitDataBuilder::ver<'a> {
             },
             |inner, _ptr| {
                 try_init!(raw::RuntimePointers::ver {
+                    #[ver(G != G15)]
                     pipes: Default::default(),
+                    #[ver(G != G15)]
                     device_control: Default::default(),
+                    #[ver(G != G15)]
                     event: Default::default(),
+                    #[ver(G != G15)]
                     fw_log: Default::default(),
+                    #[ver(G != G15)]
                     ktrace: Default::default(),
+                    #[ver(G != G15)]
                     stats: Default::default(),
 
+                    #[ver(G != G15)]
                     stats_vtx: inner.stats.vtx.gpu_pointer(),
+                    #[ver(G != G15)]
                     stats_frag: inner.stats.frag.gpu_pointer(),
+                    #[ver(G != G15)]
                     stats_comp: inner.stats.comp.gpu_pointer(),
 
+                    #[ver(G != G15)]
                     hwdata_a: inner.hwdata_a.gpu_pointer(),
+                    #[ver(G != G15)]
                     unkptr_190: inner.unkptr_190.gpu_pointer(),
+                    #[ver(G != G15)]
                     unkptr_198: inner.unkptr_198.gpu_pointer(),
+                    #[ver(G != G15)]
                     hwdata_b: inner.hwdata_b.gpu_pointer(),
+                    #[ver(G != G15)]
                     hwdata_b_2: inner.hwdata_b.gpu_pointer(),
 
+                    #[ver(G != G15)]
                     fwlog_buf: None,
 
+                    #[ver(G != G15)]
                     unkptr_1b8: inner.unkptr_1b8.gpu_pointer(),
 
-                    #[ver(G < G14X)]
+                    #[ver(G < G14X && G != G15)]
                     unkptr_1c0: inner.unkptr_1c0.gpu_pointer(),
-                    #[ver(G < G14X)]
+                    #[ver(G < G14X && G != G15)]
                     unkptr_1c8: inner.unkptr_1c8.gpu_pointer(),
 
+                    #[ver(G != G15)]
                     buffer_mgr_ctl_gpu_addr: U64(gpu::IOVA_KERN_GPU_BUFMGR_LOW),
+                    #[ver(G != G15)]
                     buffer_mgr_ctl_fw_addr: U64(gpu::IOVA_KERN_GPU_BUFMGR_HIGH),
 
+                    #[ver(G != G15)]
                     __pad0: Default::default(),
+                    #[ver(G != G15)]
                     unk_160: U64(0),
+                    #[ver(G != G15)]
                     unk_168: U64(0),
+                    #[ver(G != G15)]
                     unk_1d0: 0,
+                    #[ver(G != G15)]
                     unk_1d4: 0,
+                    #[ver(G != G15)]
                     unk_1d8: Default::default(),
 
+                    #[ver(G != G15)]
                     __pad1: Default::default(),
+                    #[ver(G != G15)]
                     gpu_scratch: raw::RuntimeScratch::ver {
                         unk_6b38: 0xff,
                         ..Default::default()
                     },
+
+                    // G15 compact wrapper. Only fields with exact semantics are
+                    // populated here; opaque backing pointers stay zero until the
+                    // matching Apple allocations are reconstructed.
+                    #[ver(G == G15)]
+                    hwdata_b: inner.hwdata_b.gpu_pointer(),
+                    #[ver(G == G15)]
+                    // Native J613 aliases wrapper +0x008 and +0x010 to the
+                    // same persistent firmware time/activity allocation.
+                    g15_fwbrn_table: U64(inner.g15_persistent_time.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_persistent_time: inner.g15_persistent_time.gpu_pointer(),
+                    #[ver(G == G15)]
+                    pipes: Default::default(),
+                    #[ver(G == G15)]
+                    device_control: Default::default(),
+                    #[ver(G == G15)]
+                    event: Default::default(),
+                    #[ver(G == G15)]
+                    fw_log: Default::default(),
+                    #[ver(G == G15)]
+                    ktrace: Default::default(),
+                    #[ver(G == G15)]
+                    stats: Default::default(),
+                    #[ver(G == G15)]
+                    fwlog_buf: None,
+                    #[ver(G == G15)]
+                    // allocateSharedData zero-fills the wrapper. Firmware owns
+                    // these six-per-FWLog-channel sequences; both start at 0.
+                    #[ver(G == G15)]
+                    fwlog_payload_slot_seq_200: Default::default(),
+                    #[ver(G == G15)]
+                    fwlog_message_seq_218: Default::default(),
+                    #[ver(G == G15)]
+                    // Explicitly cleared again by initFirmwareSharedData().
+                    fwlog_enabled_230: 0,
+                    #[ver(G == G15)]
+                    g15_ptr_234: U64(inner.g15_stats_vtx.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_ptr_23c: U64(inner.g15_stats_frag.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_ptr_244: U64(inner.g15_stats_comp.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_control_state: U64(inner.g15_control_state.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_pad_254: Default::default(),
+                    #[ver(G == G15)]
+                    g15_hwds_counters: U64(inner.g15_hwds_counters.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_pb_desc_addr: U64(inner.g15_pb_desc_table.gpu_va().get()),
+                    #[ver(G == G15)]
+                    // AGXArmFirmware::convertGPUVAToFWVA() is an identity
+                    // function on this exact G15 host driver.
+                    g15_pb_desc_fw_addr: U64(inner.g15_pb_desc_table.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_uma_page_pool_desc_addr: U64(
+                        inner.g15_uma_page_pool_desc_table.gpu_va().get(),
+                    ),
+                    #[ver(G == G15)]
+                    g15_uma_page_pool_desc_fw_addr: U64(
+                        inner.g15_uma_page_pool_desc_table.gpu_va().get(),
+                    ),
+                    #[ver(G == G15)]
+                    // All G15/G15G vtables resolve this source to
+                    // AGXAcceleratorG15::halGetDefaultUscMaxTgmem() => 4.
+                    g15_usc_max_tgmem: 4,
+                    #[ver(G == G15)]
+                    g15_zero_2d4: 0,
+                    #[ver(G == G15)]
+                    // Firmware owns +0x2d8..+0x3af and performs its own
+                    // first-boot initialization (including +0x2fc = 1 and
+                    // +0x314 = 0xabcdabcd). Keep the compile-only host image
+                    // zeroed until any additional host-side initialization is
+                    // directly proven.
+                    g15_runtime_state: Default::default(),
+                    #[ver(G == G15)]
+                    g15_marker_3b0: 0xff,
+                    #[ver(G == G15)]
+                    g15_zero_3b1: Default::default(),
+                    #[ver(G == G15)]
+                    // Exact unaligned firmware pointer to the 0x4360 HwDataA
+                    // allocation. Firmware dereferences this wrapper field
+                    // extensively, including G15-only tail offsets.
+                    g15_ptr_441: U64(inner.hwdata_a.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_zero_449: U64(0),
+                    #[ver(G == G15)]
+                    g15_zero_451: U64(0),
+                    #[ver(G == G15)]
+                    g15_tail_459: Default::default(),
                 })
             },
         )
@@ -975,47 +1526,501 @@ impl<'a> InitDataBuilder::ver<'a> {
     #[inline(never)]
     pub(crate) fn build(&mut self) -> Result<KBox<GpuObject<InitData::ver>>> {
         let runtime_pointers = self.runtime_pointers()?;
+        #[ver(G != G15)]
         let globals = self.globals()?;
+        #[ver(G != G15)]
         let fw_status = self.fw_status()?;
-        let shared_ro = &mut self.alloc.shared_ro;
+        #[ver(G != G15)]
+        let unk_buf = self.alloc.shared_ro.array_empty_tagged(0x4000, b"IDTA")?;
+        #[ver(G == G15)]
+        let g15_init_sequence = self.alloc.shared_ro.new_object(
+            Default::default(),
+            |_inner| raw::G15InitSequencePage {
+                // Exact G15/G15G empty AGFA sequence. The firmware parser
+                // starts with this record and exits immediately on kind == 0.
+                terminator: raw::G15InitSequenceEntry {
+                    value: U64(0),
+                    register_offset: U32(0),
+                    shift: U32(0),
+                    kind: U32(0),
+                    reserved: U32(0),
+                },
+                unused: Default::default(),
+            },
+        )?;
+        #[ver(G == G15)]
+        let curve = g15_curve2(self.cfg, &self.dyncfg.pwr)?;
+        #[ver(G == G15)]
+        let g15_globals = self.alloc.private.new_object(
+            Default::default(),
+            |_inner| raw::G15Q4Config {
+                // Exact G15G/J615 host values proven from the paired Apple
+                // AGXG15G driver. These are established before firmware sees
+                // q4; unresolved accelerator-derived fields remain zero.
+                // Accelerator::start zeroes +0x2970/+0x2974 and its only
+                // population path is gated by config bit 34. Base configure
+                // clears bit 34 and G15 never restores it, so both are exact 0.
+                // q4 +0x000 is 7 only when accelerator config bit 28 is set.
+                // Exact J615 keeps bit 28 clear throughout setup.
+                flags_000: U32(0),
+                // Base/Arm initFirmwareData explicitly clear these prefix
+                // dwords. +0x034 has no non-zero host writer and remains
+                // zero on either branch from the zero-filled allocation.
+                zero_004: U32(0),
+                zero_008: U32(0),
+                zero_00c: U32(0),
+                zero_010: U32(0),
+                zero_014: U32(0),
+                zero_018: U32(0),
+                unk_01c: U32(0),
+                // Apple pairs getDefaultRelaxedCLContextSwitchTimeout() with
+                // setRelaxedCLKillTimeout(); ChinookV9's default is 3000.
+                relaxed_cl_kill_timeout_020: U32(0x0bb8),
+                frg_task_timeout_024: U32(0),
+                // Base configure zeroes the complete accelerator
+                // +0x65c..+0x663 qword. Apple later copies +0x660 directly
+                // into q4 +0x028; G15/G15G configure only rewrites the packed
+                // +0x650..+0x656 feature word, so exact J615 remains zero.
+                accelerator_config_660_028: U32(0),
+                // Base AGXAccelerator::configureDevice() forces config bit 0
+                // on before firmware data construction. AGXFirmware copies
+                // that bit directly to q4 +0x02c.
+                accelerator_config_bit0_02c: U32(1),
+                // q4 +0x030 is accelerator config bit 1 / Smart Idle Off.
+                // The exact AGXG15G personality table has three T8122
+                // matches (G15G, G15G_A0, G15G_B0), and every matching
+                // subclass returns 1 from halIsSmartidleOffEnabled().
+                smart_idle_off_enabled_030: U32(1),
+                zero_034: U32(0),
+                constant_038: U32(0x78),
+                // Apple explicitly starts the CPMS/QoS control words at
+                // zero in AGXArmFirmware::initFirmwareData. +0x044 has
+                // no host population path and remains allocation-zeroed.
+                cpms_window_size_03c: U32(0),
+                cpms_tfca_size_040: U32(0),
+                zero_044: U32(0),
+                kick_channel_qos_arg2_048: U32(0),
+                kick_channel_qos_arg1_04c: U32(0),
+                unk_050: 0xffff,
+                unk_052: 0x0028,
+                unk_054: 0xffff,
+                // Exact host clear immediately after the 0x50/0x52/0x54 tuple.
+                zero_056: U32(0),
+                // G15 constructor/start establishes accelerator+0x9d08 low two
+                // bits as zero; later writers touch bits 3/5 only. Apple stores
+                // ((byte & 3) == 0) here, so the exact J615 value is 1.
+                // Apple seeds power interface 0 from accelerator +0x2288.
+                // Base configure uses 0xfe6 (4070), and exact J615 has no
+                // `gpu-max-power` override, so q4 +0x078 receives 4070.
+                // Native boot starts at zero. The host transitions this word
+                // to one immediately before the first work-pipe publication.
+                pending_submissions_074: AtomicU32::new(0),
+                // R7: traced macOS 14.8.9 on J613 has 22301 (0x571d), matching
+                // tools/j613-power-model.py for 10 USCs. Linux hardcoded the
+                // J615 base value 4070.
+                gpu_max_power_078: U32(22301),
+                // setupConfig enables interfaces 1/2 with a full-scale 0x10000
+                // target. With J615's two perf states, max pstate index 1 and
+                // gpu-pwr-min-duty-cycle=30, normalization yields 100 for both.
+                // R7: traced macOS 14.8.9 on J613 has 0x320 (800); Linux used
+                // the J615 2-perf-state normalization (100).
+                power_interface_1_target_07c: U32(800),
+                power_interface_2_target_080: U32(800),
+                low2_clear_05a: U32(1),
+                // On exact J615, the `model-slow` probe property is absent.
+                // Apple therefore writes 1 to HwDataB +0xa6c, and the arm
+                // firmware setup copies/defaults that value into q4 +0x05e.
+                // The same field is the target of setCSwitchTimerMultiplier().
+                cswitch_timer_multiplier_05e: U32(1),
+                // q4 +0x062/+0x070 are runtime-mutable controls, but the
+                // exact G15 bootstrap path never invokes their setters. The
+                // zero-filled q4 allocation therefore reaches firmware as 0.
+                cdm_cswitch_mode_change_062: U32(0),
+                command_submission_enabled_070: AtomicU32::new(0),
+                // AGXAccelerator::start() builds the GPU PerfStateInfo from
+                // exact J615 `gpu-num-perf-states = 2`. G15 constructor byte
+                // +0x4e1 is zero, so Apple takes the direct 0x448-byte copy
+                // to accelerator +0xa1e0 rather than the MGPU combiner.
+                // getPerfStateCap(domain 0) returns count - 1, and the Arm
+                // initializer stores that cap multiplied by 100 at q4+0x8c.
+                // R7: traced macOS 14.8.9 on J613 has 0x320 (800) = (9-1)*100,
+                // i.e. J613's larger perf-state count; Linux used J615's (2-1)*100.
+                perf_state_cap_x100_08c: U32(800),
+                // setupConfig explicitly clears the firmware-object backing
+                // words at +0x17a0/+0x17a4/+0x17a8/+0x17ac/+0x17b0 and
+                // the +0x17b4 validity byte. initPowerAndPerformanceData()
+                // copies those bootstrap values to q4 +0x90..+0xa4 before
+                // any performance-controller runtime update. The J615 ADT
+                // target/boost values are configuration inputs, not these
+                // initial q4 words.
+                performance_target_090: U32(0),
+                performance_transfer_output_094: U32(0),
+                performance_boost_min_util_098: U32(0),
+                performance_boost_ce_step_09c: U32(0),
+                performance_reset_iters_0a0: U32(0),
+                performance_boost_min_util_valid_0a4: 0,
+                // R39: this region was the only byte-level mismatch in the
+                // initial native/Linux q4 objects after decoded scalars were
+                // reconciled. It contains structured USC/resource masks and
+                // reaches firmware before command submission is enabled.
+                pad_0a5: g15_j613_q4_pad_0a5(),
+                // q4 +0x26f is the high byte of curve 1's t3 coefficient at
+                // +0x26c, rather than an independent flag. Native J613 has
+                // the full coefficient 0x03ffffff here.
+                conflict_scan_enable_26f: 3,
+                // R41 completes curve 1 and supplies all of curve 2. Native
+                // capture proves these bytes are stable through completion.
+                pad_270: g15_q4_pad_270(&curve),
+                // AGXAccelerator::configurePowerAndPerformanceController()
+                // establishes the Smart Idle defaults before configureDevice
+                // probes its optional gpu-idleoff-* overrides. Exact J615
+                // omits all ten properties, so initFirmwareData copies these
+                // unchanged defaults into q4 +0x7a8..+0x7cc.
+                smart_idle_standby_timer_us_7a8: U32(700),
+                smart_idle_prob_init_val_7ac: f32!(1.0),
+                smart_idle_fn_hit_7b0: f32!(0.8),
+                smart_idle_fi_hit_7b4: f32!(0.2),
+                smart_idle_fn_miss_7b8: f32!(0.9),
+                smart_idle_fi_miss_7bc: f32!(0.1),
+                smart_idle_nei_hit_7c0: f32!(0.25),
+                smart_idle_min_confidence_7c4: f32!(0.7),
+                smart_idle_high_confidence_7c8: f32!(0.9),
+                smart_idle_reset_iterations_7cc: U32(6),
+                // initPowerAndPerformanceData() enables UT and CLVR by
+                // default. It also copies the two keepalive thresholds from
+                // accelerator +0x1e90/+0x1e8c. configureDevice establishes
+                // both as 100 before optional property overrides; exact J615
+                // omits both gpu-keepalive-* threshold properties.
+                ut_engagement_enabled_7d0: U32(1),
+                clvr_engagement_enabled_7d4: U32(1),
+                gpu_keepalive_perf_mode_threshold_7d8: U32(100),
+                gpu_keepalive_off_mode_threshold_7dc: U32(100),
+                // AGXArmFirmware::init() explicitly clears the entire q4
+                // register-patch staging span through +0x96b. Firmware later
+                // reads +0x964 as the record count for entries at +0x7f4;
+                // exact J615 bootstrap therefore takes the zero-count path.
+                boot_patch_record_count_964: U32(0),
+                boot_patch_count_zero_968: U32(0),
+                // These are runtime inputs from the IOGPU
+                // set_display_params_for_gpu user-client method. Apple starts
+                // the zeroed q4 block with no display override; firmware falls
+                // back to its live timestamp/interval state while both are 0.
+                // The interval, once supplied, is clamped by the host to
+                // 100000..400000 ticks in the firmware 24 MHz timebase.
+                display_pm_timestamp_96c: U64(0),
+                display_pm_interval_974: U64(0),
+                // AGXArmFirmware::setupConfig copies the four values below
+                // from accelerator +0x1e48..+0x1e60. AGXAccelerator's static
+                // initialization proves their exact J615 values.
+                // configureDevice establishes the exact seven-word source
+                // record at accelerator +0x1e48..+0x1e60 and setupConfig
+                // copies it to q4 +0x97c..+0x994. Direct setters prove the
+                // first three words are the 3D/TA/CL progress-check intervals.
+                progress_check_interval_3d_97c: U32(40),
+                progress_check_interval_ta_980: U32(10),
+                progress_check_interval_cl_984: U32(250),
+                unk_988: U32(1),
+                unk_98c: U32(1),
+                unk_990: U32(100),
+                unk_994: U32(1),
+                // AGXFirmware::init() invokes the active ChinookV9
+                // setupConfig() before firmware data initialization. That
+                // establishes 2/40/5 as the three delay defaults and clears
+                // their override state. Exact J615 omits the corresponding
+                // gpu-*-delay/early-wake properties, so
+                // initPowerAndPerformanceData() selects those defaults and
+                // writes them directly to q4 +0x9a0/+0x9a4/+0x9a8.
+                gpu_idle_off_delay_ms_9a0: U32(g15_idle_off_delay_ms()),
+                fender_idle_off_delay_ms_9a4: U32(40),
+                fw_early_wake_timeout_ms_9a8: U32(5),
+                // Exact ChinookV9 defaults, applied by paired getter/setter
+                // calls in AGXArmFirmware::initFirmwareData.
+                cl_context_switch_timeout_9b0: U32(0x28),
+                cl_kill_timeout_9b4: U32(0x32),
+                // initFirmwareData explicitly clears the GVDM timer field;
+                // setGVDMTimerInterval() targets the same q4 +0x9ac word.
+                gvdm_timer_interval_9ac: U32(0),
+                cdm_backoff_timeout_9bc: 0x04,
+                // Exact host bootstrap clears/retains these as zero. The
+                // table selector is explicitly zeroed before firmware can
+                // take the optional +0x9e5 table-copy path.
+                zero_9b8: U32(0),
+                table_selector_9dd: U64(0),
+                zero_de5: U32(0),
+                // Keepalive override setters are runtime-only. Zero means
+                // no override; threshold getters fall back to +0x7d8/+0x7dc.
+                gpu_keepalive_override_de9: U32(0),
+                gfxc_keepalive_override_ded: U32(0),
+                gpu_keepalive_perf_mode_threshold_override_df1: U32(0),
+                gpu_keepalive_off_mode_threshold_override_df5: U32(0),
+                // initFirmwareData calls ChinookV9 initSoftFaultSettings(true).
+                // Its updater encodes enabled as bit0=1, bit1=0, bit2=0 and
+                // masks the word to three bits, yielding exact q4 +0xdf9 = 1.
+                // R4: traced macOS 14.8.9 on J613 has 3 here.
+                soft_fault_settings_df9: U32(3),
+                ..Default::default()
+            },
+        )?;
+        #[ver(G == G15)]
+        let g15_q21 = self.alloc.shared.new_object(
+            Default::default(),
+            |_inner| raw::G15SharedStatus {
+                host_flags: 0,
+                banner_guard: AtomicU32::new(1),
+                unk_08: 0,
+                busy: AtomicU32::new(0),
+                unk_10: 0,
+                firmware_ready: AtomicU32::new(0),
+                power_state: AtomicU32::new(0),
+                unk_1c: 0,
+            },
+        )?;
+        #[ver(G == G15)]
+        let mut g15_q22_alloc = alloc::G15SharedBank1Allocator::new(
+            self.dev,
+            self.g15_shared_bank1.clone().ok_or(EINVAL)?,
+            mmu::UAT_PGSZ,
+            mmu::PROT_G15_RANGE7_FW,
+            true,
+            None,
+        );
+        #[ver(G == G15)]
+        let g15_mapping_ring_backing =
+            g15_q22_alloc.new_default::<G15MappingRingBacking>()?;
+        #[ver(G == G15)]
+        let g15_mapping_notifier = mmu::G15MappingNotifierHandle::new(Arc::pin_init(
+            new_mutex!(
+                mmu::G15MappingNotifier::new(
+                    self.dev,
+                    g15_mapping_ring_backing,
+                ),
+                "g15_mapping_notifier"
+            ),
+            GFP_KERNEL,
+        )?);
+        #[ver(G == G15)]
+        let (g15_cache_flush_state_va, g15_cache_flush_ring_va) = {
+            let notifier = g15_mapping_notifier.lock();
+            (notifier.state_gpu_va(), notifier.ring_gpu_va())
+        };
+        #[ver(G == G15)]
+        let g15_q22 = self.alloc.shared.new_object(
+            Default::default(),
+            |_inner| raw::G15Q22Shared {
+                // Apple allocFirmwareData() calls allocateSharedData(..., true,
+                // false) with eGartRange=7, zero extra options, and exact 0x20 /
+                // 0x1800 suballocations. That is option word 0x700000007, so
+                // these bootstrap objects use the same shared bank-1 PTE class
+                // as later range-7 PM resources. The q22 producer is not yet
+                // attached while these two self-hosting mappings are created.
+                shared_ptr_4568: U64(g15_cache_flush_state_va),
+                shared_ptr_4570: U64(g15_cache_flush_ring_va),
+                // Apple sets +0x45c4 to one before firmware starts. G15's
+                // accelerator configure path clears feature bit 28 before the
+                // const smart-idle query, so +0xc3cc is exactly zero on J615.
+                host_flag_45c4: U32(1),
+                // initFirmwareData starts this at zero; setKickChannelQos()
+                // flips it to one before updating q4 +0x04c/+0x048.
+                kick_channel_qos_valid_c3c8: U32(0),
+                feature_c3cc: U32(0),
+                ..Default::default()
+            },
+        )?;
+        #[ver(G == G15)]
+        let q23_pwr = &self.dyncfg.pwr;
+        #[ver(G == G15)]
+        let q23_period_s = F32::from(q23_pwr.power_sample_period) / f32!(1000.0);
+        #[ver(G == G15)]
+        let g15_q23 = self.alloc.shared.new_object(
+            Default::default(),
+            |_inner| raw::G15Q23Shared {
+                // Exact E056 mirror of the G15G DPE leakage-update image.
+                snapshot_update_158: U32(0),
+                snapshot_15c: U32(1),
+                snapshot_160: U32(500),
+                snapshot_164: U32(5),
+                snapshot_168: U64(0x0000_30d4_0000_30d4),
+                snapshot_170: U64(0x0000_30d4_0000_30d4),
+                snapshot_178: U64(0x0000_0bb8_0000_30d4),
+                snapshot_180: U64(0x0000_0bb8_0000_0bb8),
+                snapshot_188: U64(0x0000_30d4_0000_30d4),
+                snapshot_190: U64(0x0000_30d4_0000_30d4),
+                snapshot_198: U64(0x0000_30d4_0000_30d4),
+                snapshot_1a0: U64(0x0000_30d4_0000_30d4),
+                snapshot_1a8: U32(1),
+                tuning_update_1d0: 0,
+                host_zero_1e8: U32(0),
+                // Power-control tuning block. Each word is the matching
+                // PwrConfig value (gains scaled by the sample period, as in
+                // HwDataA); together they equal the R8 capture from macOS.
+                base_params_010: Array::new([
+                    U32(q23_pwr.avg_power_filter_tc_ms / q23_pwr.power_sample_period),
+                    U32((q23_pwr.avg_power_ki_only * q23_period_s).to_bits()),
+                    U32(q23_pwr.avg_power_kp.to_bits()),
+                    U32(q23_pwr.avg_power_min_duty_cycle),
+                    U32(q23_pwr.avg_power_target_filter_tc),
+                ]),
+                limit_0a8: U32(self.cfg.da.unk_8cc),
+                tuning_0ac: Array::new([
+                    U32(0),
+                    U32(0),
+                    U32(0),
+                    U32(q23_pwr.fast_die0_proportional_gain.to_bits()),
+                    U32((q23_pwr.fast_die0_integral_gain * q23_period_s).to_bits()),
+                    U32(0),
+                    U32(0),
+                ]),
+                update_0cc: U32(0x1),
+                tuning_0d0: Array::new([
+                    U32(q23_pwr.max_power_mw),
+                    U32(q23_pwr.ppm_kp.to_bits()),
+                    U32((q23_pwr.ppm_ki * q23_period_s).to_bits()),
+                    U32(0),
+                    U32(0),
+                    U32(0),
+                ]),
+                hold_0ec: U32(0x1),
+                ..Default::default()
+            },
+        )?;
+
+        #[ver(G == G15)]
+        {
+            // q4/q21/q22/q23 are now exact-size typed G15 root objects.
+            // Fields whose accelerator/ADT source is not yet reconstructed
+            // deliberately remain zero; runtime G15 dispatch is still off.
+        }
+        let cfg = self.cfg;
+
+        // 16 KiB UAT pages use 11 index bits at the lower levels. G15 keeps
+        // the same three-level layout but widens the root (shift 36) from
+        // 8 entries (39-bit IAS) to 64 entries (42-bit IAS).
+        let root_bits = self.cfg.uat_ias.checked_sub(36).ok_or(EINVAL)?;
+        if root_bits > 11 {
+            return Err(EINVAL);
+        }
+        let root_entries = 1usize << root_bits;
 
         let obj = self.alloc.private.new_init(
             try_init!(InitData::ver {
-                unk_buf: shared_ro.array_empty_tagged(0x4000, b"IDTA")?,
+                #[ver(G != G15)]
+                unk_buf,
                 runtime_pointers,
+                #[ver(G != G15)]
                 globals,
+                #[ver(G != G15)]
                 fw_status,
+                #[ver(G == G15)]
+                g15_init_sequence,
+                #[ver(G == G15)]
+                g15_globals,
+                #[ver(G == G15)]
+                g15_q21,
+                #[ver(G == G15)]
+                g15_mapping_notifier,
+                #[ver(G == G15)]
+                g15_q22,
+                #[ver(G == G15)]
+                g15_q23,
             }),
             |inner, _ptr| {
-                let cfg = &self.cfg;
                 try_init!(raw::InitData::ver {
-                    #[ver(V == V13_5 && G != G14X)]
+                    #[ver(V == V13_5 && G != G14X && G != G15)]
                     ver_info: Array::new([0x6ba0, 0x1f28, 0x601, 0xb0]),
                     #[ver(V == V13_5 && G == G14X)]
                     ver_info: Array::new([0xb390, 0x70f8, 0x601, 0xb0]),
+                    #[ver(G != G15)]
                     unk_buf: inner.unk_buf.gpu_pointer(),
+                    #[ver(G != G15)]
                     unk_8: 0,
+                    #[ver(G != G15)]
                     unk_c: 0,
+                    #[ver(G != G15)]
                     runtime_pointers: inner.runtime_pointers.gpu_pointer(),
+                    #[ver(G != G15)]
                     globals: inner.globals.gpu_pointer(),
+                    #[ver(G != G15)]
                     fw_status: inner.fw_status.gpu_pointer(),
+                    #[ver(G != G15)]
                     uat_page_size: 0x4000,
+                    #[ver(G != G15)]
                     uat_page_bits: 14,
+                    #[ver(G != G15)]
                     uat_num_levels: 3,
+                    #[ver(G != G15)]
                     uat_level_info: Array::new([
-                        Self::uat_level_info(cfg, 36, 8),
-                        Self::uat_level_info(cfg, 25, 2048),
-                        Self::uat_level_info(cfg, 14, 2048),
+                        Self::uat_level_info(&cfg, 36, root_entries),
+                        Self::uat_level_info(&cfg, 25, 2048),
+                        Self::uat_level_info(&cfg, 14, 2048),
                     ]),
+                    #[ver(G != G15)]
                     __pad0: Default::default(),
+                    #[ver(G != G15)]
                     host_mapped_fw_allocations: 1,
+                    #[ver(G != G15)]
                     unk_ac: 0,
+                    #[ver(G != G15)]
                     unk_b0: 0,
+                    #[ver(G != G15)]
                     unk_b4: 0,
+                    #[ver(G != G15)]
                     unk_b8: 0,
+
+                    // G15 top-level root reconstructed from
+                    // AGXArmFirmware::initFirmwareData and RTKit-2419.140.12.
+                    #[ver(G == G15)]
+                    g15_q0_signature: U64(0x0c08_e21e_8380_0490),
+                    #[ver(G == G15)]
+                    g15_q1_init_sequence: U64(inner.g15_init_sequence.gpu_va().get()),
+                    // Exact: Apple's root allocation is zeroed and the G15
+                    // host constructor never writes q2.
+                    #[ver(G == G15)]
+                    g15_q2: U64(0),
+                    #[ver(G == G15)]
+                    g15_q3_runtime_pointers: U64(inner.runtime_pointers.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_q4_globals: U64(inner.g15_globals.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_q5_host_mapped: U64(0x0000_0001_0000_0000),
+                    // q6..q20 are the compact UAT description. Apple writes
+                    // q6..q18 only; q19/q20 are the final 0x10 bytes of this
+                    // block's zero pad and stay zero from the zeroed root allocation.
+                    // G15's Apple ADT advertises a 43-bit virtual address size including the
+                    // TTBR selector, i.e. a 42-bit per-TTBR input width. That
+                    // widens the shift-36 root from 8 to 64 entries; lower levels
+                    // remain the established 25/14 shifts with 2048 entries.
+                    #[ver(G == G15)]
+                    g15_q6_q20_uat: raw::G15UatConfig {
+                        page_size: 0x4000,
+                        page_bits: 14,
+                        num_levels: 3,
+                        level_info: Array::new([
+                            Self::uat_level_info(&cfg, 36, root_entries),
+                            Self::uat_level_info(&cfg, 25, 2048),
+                            Self::uat_level_info(&cfg, 14, 2048),
+                        ]),
+                        __pad0: Default::default(),
+                    },
+                    #[ver(G == G15)]
+                    g15_q21: U64(inner.g15_q21.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_q22: U64(inner.g15_q22.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_q23: U64(inner.g15_q23.gpu_va().get()),
+                    #[ver(G == G15)]
+                    g15_phantom: PhantomData,
                 })
             },
         )?;
         Ok(KBox::new(obj, GFP_KERNEL)?)
+    }
+}
+
+/// G15 GPU idle power-off delay: the ChinookV9 default 2 ms, or the
+/// `g15_idle_off_delay_ms` experiment (the G15 form of KeepGpuPowered).
+pub(crate) fn g15_idle_off_delay_ms() -> u32 {
+    match *crate::module_parameters::g15_idle_off_delay_ms.value() {
+        0 => 2,
+        v => v,
     }
 }

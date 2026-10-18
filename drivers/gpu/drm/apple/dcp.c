@@ -572,6 +572,16 @@ int dcp_start(struct platform_device *pdev)
 	return ret;
 }
 
+/*
+ * On DCP firmware 14.7 (t8122 / M3) the full power-down sequence makes the
+ * firmware fault on the RT bandwidth dashboard mapping and crash, leaving the
+ * display dead until reboot. With soft_poweroff the panel is only blanked
+ * (black frame, backlight off) and the DCP stays powered.
+ */
+bool dcp_soft_poweroff = true;
+module_param_named(soft_poweroff, dcp_soft_poweroff, bool, 0644);
+MODULE_PARM_DESC(soft_poweroff, "Blank the panel instead of powering down DCP firmware 14.7 (default: true)");
+
 static void _dcp_poweroff(struct apple_dcp *dcp)
 {
 	switch (dcp->fw_compat) {

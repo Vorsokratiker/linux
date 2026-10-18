@@ -807,6 +807,16 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 	u32 handle;
 	dev_info(dcp->dev, "dcp_poweron() starting\n");
 
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+	if (dcp->soft_off) {
+		dcp->soft_off = false;
+		/* the next swap restores the backlight */
+		dcp->brightness.update = true;
+		dev_info(dcp->dev, "dcp_poweron(): leaving soft power-off\n");
+		return;
+	}
+#endif
+
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
 		return;
@@ -940,6 +950,33 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	}
 
 	dev_dbg(dcp->dev, "%s: clear swap submitted: %u\n", __func__, swap_id);
+
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+	if (dcp_soft_poweroff && dcp_has_panel(dcp)) {
+		/*
+		 * The DCP stays on and keeps scanning out until the blanking
+		 * swap is on screen. DRM unmaps the old framebuffer as soon as
+		 * this returns, so wait for that swap to complete: returning at
+		 * submission let the display read the unmapped framebuffer
+		 * (DART faults, then an axi_rd_err firmware crash on logout).
+		 */
+		unsigned long start = jiffies;
+		unsigned long end = start + msecs_to_jiffies(100);
+
+		while ((s32)(READ_ONCE(dcp->last_swap_id) - swap_id) < 0 &&
+		       time_before(jiffies, end))
+			usleep_range(1000, 2000);
+		if ((s32)(READ_ONCE(dcp->last_swap_id) - swap_id) < 0)
+			dev_warn(dcp->dev,
+				 "dcp_poweroff(): clear swap %u not complete after 100 ms (last %u)\n",
+				 swap_id, READ_ONCE(dcp->last_swap_id));
+		dcp->soft_off = true;
+		dev_info(dcp->dev,
+			 "dcp_poweroff(): panel blanked after %u ms, DCP left powered (soft_poweroff)\n",
+			 jiffies_to_msecs(jiffies - start));
+		return;
+	}
+#endif
 
 	poff_cookie = kzalloc(sizeof(*poff_cookie), GFP_KERNEL);
 	if (!poff_cookie)

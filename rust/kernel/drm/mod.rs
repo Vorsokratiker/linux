@@ -7,6 +7,8 @@ pub mod driver;
 pub mod file;
 pub mod gem;
 pub mod gpuvm;
+#[cfg(CONFIG_DRM_GPUVM = "y")]
+pub mod gpuvm_legacy;
 pub mod ioctl;
 pub mod mm;
 pub mod sched;

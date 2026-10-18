@@ -139,6 +139,12 @@ macro_rules! default_zeroed {
 #[repr(C, packed)]
 pub(crate) struct Pad<const N: usize>([u8; N]);
 
+impl<const N: usize> Pad<N> {
+    pub(crate) fn new(data: [u8; N]) -> Self {
+        Self(data)
+    }
+}
+
 /// SAFETY: Primitive type, safe to zero-init.
 unsafe impl<const N: usize> Zeroable for Pad<N> {}
 

@@ -15,6 +15,7 @@
 #include <linux/ioport.h>
 #include <linux/libfdt.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_fdt.h>
 #include <linux/of_platform.h>
 #include <linux/mm.h>
@@ -847,8 +848,12 @@ int of_reserved_mem_region_to_resource(const struct device_node *np,
 		return -ENODEV;
 
 	rmem = of_reserved_mem_lookup(target);
+	/*
+	 * A region added by a runtime overlay (the J613 G15 test overlay) was
+	 * never reserved at boot; it must already lie outside Linux RAM.
+	 */
 	if (!rmem)
-		return -EINVAL;
+		return of_address_to_resource(target, 0, res);
 
 	resource_set_range(res, rmem->base, rmem->size);
 	res->flags = IORESOURCE_MEM;

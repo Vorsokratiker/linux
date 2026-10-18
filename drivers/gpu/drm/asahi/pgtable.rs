@@ -10,12 +10,14 @@ use core::fmt::Debug;
 use core::mem::size_of;
 use core::ops::Range;
 use core::sync::atomic::{
+    AtomicPtr,
     AtomicU64,
     Ordering, //
 };
 
 use kernel::{
     addr::PhysicalAddr,
+    bindings,
     error::Result,
     page::Page,
     prelude::*, //
@@ -59,9 +61,92 @@ const UAT_LVMSK: u64 = (UAT_LVSZ - 1) as u64;
 
 const UAT_LEVELS: usize = 3;
 
-/// UAT input address space
-pub(crate) const UAT_IAS: usize = 39;
-const UAT_IASMSK: u64 = (1u64 << UAT_IAS) - 1;
+/// Page-table pages with no `struct page`.
+///
+/// On a normal m1n1/U-Boot boot of the J613 the bootloader's UAT regions (the
+/// kernel bank-1 root and the firmware shared L2 before it) lie above Linux
+/// RAM, so they cannot be borrowed as pages. The MMU allows that physical range
+/// once; pages in it are mapped write-back on first use and stay mapped for
+/// the life of the module. Any other address without a `struct page` is an
+/// error, as before.
+const FOREIGN_PT_SLOTS: usize = 32;
+static FOREIGN_PT_RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FOREIGN_PT_PHYS: [AtomicU64; FOREIGN_PT_SLOTS] =
+    [const { AtomicU64::new(0) }; FOREIGN_PT_SLOTS];
+static FOREIGN_PT_VIRT: [AtomicPtr<u8>; FOREIGN_PT_SLOTS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; FOREIGN_PT_SLOTS];
+
+/// Allow page-table pages in `range` that are not Linux RAM.
+pub(crate) fn allow_foreign_tables(range: Range<PhysicalAddr>) -> Result {
+    if (range.start | range.end) & (UAT_PGMSK as PhysicalAddr) != 0 || range.start >= range.end {
+        return Err(EINVAL);
+    }
+    let old = FOREIGN_PT_RANGE[1].load(Ordering::Acquire);
+    if old != 0 {
+        let same = FOREIGN_PT_RANGE[0].load(Ordering::Acquire) == range.start && old == range.end;
+        return if same { Ok(()) } else { Err(EBUSY) };
+    }
+    FOREIGN_PT_RANGE[0].store(range.start, Ordering::Release);
+    FOREIGN_PT_RANGE[1].store(range.end, Ordering::Release);
+    Ok(())
+}
+
+fn foreign_table(phys: PhysicalAddr) -> Result<*mut u8> {
+    let start = FOREIGN_PT_RANGE[0].load(Ordering::Acquire);
+    let end = FOREIGN_PT_RANGE[1].load(Ordering::Acquire);
+    if phys & (UAT_PGMSK as PhysicalAddr) != 0 || phys < start || phys >= end {
+        pr_err!("UATPageTable: table at {:#x} has no struct page and is outside the UAT regions\n", phys);
+        return Err(EIO);
+    }
+    for i in 0..FOREIGN_PT_SLOTS {
+        if FOREIGN_PT_PHYS[i].load(Ordering::Acquire) == phys {
+            let virt = FOREIGN_PT_VIRT[i].load(Ordering::Acquire);
+            if !virt.is_null() {
+                return Ok(virt);
+            }
+        }
+    }
+    // SAFETY: `phys` is a page of the bootloader's UAT page-table regions,
+    // which are ordinary memory outside Linux RAM, so no other kernel mapping
+    // of it exists.
+    let virt: *mut u8 =
+        unsafe { bindings::memremap(phys, UAT_PGSZ, bindings::MEMREMAP_WB as _) }.cast();
+    if virt.is_null() {
+        return Err(ENOMEM);
+    }
+    for i in 0..FOREIGN_PT_SLOTS {
+        if FOREIGN_PT_PHYS[i]
+            .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            FOREIGN_PT_VIRT[i].store(virt, Ordering::Release);
+            return Ok(virt);
+        }
+    }
+    // SAFETY: `virt` came from memremap() above and was never published.
+    unsafe { bindings::memunmap(virt.cast()) };
+    Err(ENOMEM)
+}
+
+/// Run `f` on `len` bytes at `off` in the page-table page at `phys`.
+fn with_table<T>(
+    phys: PhysicalAddr,
+    off: usize,
+    len: usize,
+    f: impl FnOnce(*mut u8) -> Result<T>,
+) -> Result<T> {
+    // SAFETY: Page tables are either allocated by us (Linux RAM) or
+    // bootloader-managed; a pfn that passes the RAM check has a struct page.
+    if let Some(page) = unsafe { Page::borrow_phys(&phys) } {
+        return page.with_pointer_into_page(off, len, f);
+    }
+    if off > UAT_PGSZ || len > UAT_PGSZ - off {
+        return Err(EINVAL);
+    }
+    let base = foreign_table(phys)?;
+    // SAFETY: `base` maps the whole page and `off + len` is within it.
+    f(unsafe { base.add(off) })
+}
 
 const PTE_TYPE_BITS: u64 = 3;
 const PTE_TYPE_LEAF_TABLE: u64 = 3;
@@ -155,6 +240,53 @@ pub(crate) mod prot {
     pub(crate) const PROT_FW_PRIV_RW: Prot = PROT_FW_RW.memattr(MEMATTR_CACHED);
     /// Firmware/GPU shared (uncached) RW
     pub(crate) const PROT_GPU_FW_SHARED_RW: Prot = PROT_FW_GPU_RW.memattr(MEMATTR_UNCACHED);
+    /// Exact non-legacy G15 range-5 PTE protection shape used by ordinary
+    /// GTP/TPC and Parameter Scene Allocations.  Do not infer the older
+    /// generation `PROT_FW_GPU_NA` semantic name here: the mechanically
+    /// recovered G15 UAT encoder emits AP=0, memattr=uncached, GPU-access=1,
+    /// PXN=UXN=0 for this resource class.
+    pub(crate) const PROT_G15_RANGE5_UNCACHED: Prot =
+        PROT_FW_GPU_NA.memattr(MEMATTR_UNCACHED);
+    /// Exact non-legacy G15 range-5 cached PTE shape used by the PM record
+    /// backing. SecureGart compact 0x300 emits AP=0, cached memory,
+    /// GPU-access=1, PXN=UXN=0. This intentionally does not reuse the older
+    /// `PROT_GPU_FW_PRIV_RW`, which would add PXN/UXN bits not present here.
+    pub(crate) const PROT_G15_RANGE5_CACHED: Prot =
+        PROT_FW_GPU_NA.memattr(MEMATTR_CACHED);
+    /// Dynamically proven M3/G15 code heap class from the 14.8.3 m1n1 path:
+    /// OS=1, AP=GPU-only (2), cached, UXN=1, PXN=0.
+    pub(crate) const PROT_G15_RANGE5_CODE: Prot =
+        PROT_GPU_RW.memattr(MEMATTR_CACHED);
+    /// Exact 23J220 AGXUMAFList Page Pool List / Backup Page List class.
+    /// Both list mappings use eGartRange 5 with caller options 0x20000000003;
+    /// SecureMemoryMap + SecureGart reduce that path to compact UAT option
+    /// 0x300. Keep a semantic FList name even though its PTE bits equal the
+    /// already-modeled cached range-5 class.
+    pub(crate) const PROT_G15_RANGE5_FLIST_LIST: Prot = PROT_G15_RANGE5_CACHED;
+    /// Exact non-legacy G15 eGartRange-7 firmware-shared protection shape.
+    /// Apple uses option word 0x700000007 for the q22 mapping-control state/ring,
+    /// PMPageMetricsBuffer, and Parameter Scene statistics resources. SecureGart
+    /// produces compact 0x007 and the UAT encoder emits AP=1, device memattr,
+    /// UXN=1, GPU-access=1, PXN=0.
+    pub(crate) const PROT_G15_RANGE7_FW: Prot =
+        PROT_FW_RW.memattr(MEMATTR_DEV);
+    /// Early native write1337 maps the firmware-owned queue pointers and
+    /// timestamp-queue state with AP=1, uncached normal memory, UXN=1,
+    /// GPU-access=1, PXN=0.
+    /// Keep this separate from FList even though both encode the same leaf.
+    pub(crate) const PROT_G15_RANGE7_QUEUE_STATE: Prot =
+        PROT_FW_RW.memattr(MEMATTR_UNCACHED);
+    /// Exact 23J220 AGXUMAFList FW-Uncached-State range-7 protection.
+    /// This is a separate SecureMemoryMap class from PM/q22 range-7: compact
+    /// option 0x00b encodes AP=1, uncached memory, UXN=1, GPU-access=1, PXN=0.
+    pub(crate) const PROT_G15_RANGE7_FLIST_FW: Prot =
+        PROT_FW_RW.memattr(MEMATTR_UNCACHED);
+    /// Exact non-legacy G15 eGartRange-8 Page-Pool-State protection shape.
+    /// The FList SecureMemoryMap path differs from the PM range-7 resource
+    /// class: exact 23J220 derives compact UAT option 0x003, which encodes
+    /// AP=1, cached memory, UXN=1, GPU-access=1, PXN=0.
+    pub(crate) const PROT_G15_RANGE8_FW: Prot =
+        PROT_FW_RW.memattr(MEMATTR_CACHED);
     /// Firmware/GPU shared (private) RW
     pub(crate) const PROT_GPU_FW_PRIV_RW: Prot = PROT_FW_GPU_RW.memattr(MEMATTR_CACHED);
     /// Firmware-RW/GPU-RO shared (private) RW
@@ -166,6 +298,37 @@ pub(crate) mod prot {
     /// GPU shared/coherent WO
     pub(crate) const PROT_GPU_SHARED_WO: Prot = PROT_GPU_WO.memattr(MEMATTR_UNCACHED);
 }
+
+// Apple non-legacy G15 SecureGart/UAT protection bits, excluding AF/type/
+// non-global bits.  PM scene/TPC compact 0x308 -> high GPU-access + uncached.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE5_UNCACHED.as_pte() & UAT_PROT_BITS)
+    == 0x0080_0000_0000_0008) as usize];
+// PM-record compact 0x300 -> G15 GPU-access high bit + cached memory,
+// with no PXN/UXN bits.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE5_CACHED.as_pte() & UAT_PROT_BITS)
+    == 0x0080_0000_0000_0000) as usize];
+// M3/G15 code heap: cached GPU-only RW, UXN=1, PXN=0.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE5_CODE.as_pte() & UAT_PROT_BITS)
+    == 0x00c0_0000_0000_0080) as usize];
+// FList Page/Backup lists: exact compact 0x300, intentionally equal to the
+// cached range-5 protection bits while retaining separate ownership semantics.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE5_FLIST_LIST.as_pte() & UAT_PROT_BITS)
+    == 0x0080_0000_0000_0000) as usize];
+// Range-7 FW-shared resources: compact 0x007 -> AP=1, device memattr,
+// UXN + GPU-access high bits.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE7_FW.as_pte() & UAT_PROT_BITS)
+    == 0x00c0_0000_0000_0044) as usize];
+// Timestamp-queue/channel-memory state: native compact 0x00b.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE7_QUEUE_STATE.as_pte() & UAT_PROT_BITS)
+    == 0x00c0_0000_0000_0048) as usize];
+// FList FW-Uncached State: compact 0x00b -> AP=1, uncached memattr,
+// UXN + GPU-access high bits.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE7_FLIST_FW.as_pte() & UAT_PROT_BITS)
+    == 0x00c0_0000_0000_0048) as usize];
+// FList range-8 Page-Pool State: compact 0x003 -> AP=1, cached memattr,
+// UXN + GPU-access high bits.
+const _: [(); 1] = [(); ((prot::PROT_G15_RANGE8_FW.as_pte() & UAT_PROT_BITS)
+    == 0x00c0_0000_0000_0040) as usize];
 
 impl Prot {
     const fn from_bits(ap: u8, uxn: u16, pxn: u16) -> Self {
@@ -222,7 +385,7 @@ impl Prot {
         Self { memattr, ..*self }
     }
 
-    const fn as_pte(&self) -> u64 {
+    pub(crate) const fn as_pte(&self) -> u64 {
         (self.ap as u64) << UAT_AP_SHIFT
             | (self.high_bits as u64) << UAT_HIGH_BITS_SHIFT
             | (self.memattr as u64) << UAT_MEMATTR_SHIFT
@@ -248,36 +411,77 @@ impl Default for Prot {
 pub(crate) struct DumpedPage {
     pub(crate) iova: u64,
     pub(crate) pte: u64,
+    // Read by the crash dump only (unused without its caller).
+    #[allow(dead_code)]
     pub(crate) data: Option<Owned<Page>>,
 }
 
 pub(crate) struct UatPageTable {
     ttb: PhysicalAddr,
     ttb_owned: bool,
+    non_global: bool,
     va_range: Range<u64>,
+    ias_mask: u64,
     oas_mask: u64,
 }
 
 impl UatPageTable {
-    pub(crate) fn new(oas: u32) -> Result<Self> {
-        mod_pr_debug!("UATPageTable::new: oas={}\n", oas);
+    fn address_mask(bits: u32) -> Result<u64> {
+        if bits == 0 || bits >= 64 {
+            return Err(EINVAL);
+        }
+        Ok((1u64 << bits) - 1)
+    }
+
+    fn new_owned(ias: u32, oas: u32, non_global: bool) -> Result<Self> {
+        mod_pr_debug!(
+            "UATPageTable::new_owned: ias={} oas={} non_global={}\n",
+            ias,
+            oas,
+            non_global
+        );
+        let ias_mask = Self::address_mask(ias)?;
+        let oas_mask = Self::address_mask(oas)?;
         let ttb_page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
         let ttb = Page::into_phys(ttb_page);
         Ok(UatPageTable {
             ttb,
             ttb_owned: true,
-            va_range: 0..(1u64 << UAT_IAS),
-            oas_mask: (1u64 << oas) - 1,
+            non_global,
+            va_range: 0..(1u64 << ias),
+            ias_mask,
+            oas_mask,
         })
     }
 
-    pub(crate) fn new_with_ttb(ttb: PhysicalAddr, va_range: Range<u64>, oas: u32) -> Result<Self> {
+    pub(crate) fn new(ias: u32, oas: u32) -> Result<Self> {
+        Self::new_owned(ias, oas, true)
+    }
+
+    /// Allocate a driver-owned root whose leaf mappings are global. G15 uses
+    /// this shape for the accelerator-shared UAT bank 1 imported by every
+    /// client context. Existing user roots remain non-global.
+    // G15 bank 1 only; unused while that path is off.
+    #[allow(dead_code)]
+    pub(crate) fn new_global(ias: u32, oas: u32) -> Result<Self> {
+        Self::new_owned(ias, oas, false)
+    }
+
+    pub(crate) fn new_with_ttb(
+        ttb: PhysicalAddr,
+        va_range: Range<u64>,
+        ias: u32,
+        oas: u32,
+    ) -> Result<Self> {
         mod_pr_debug!(
-            "UATPageTable::new_with_ttb: ttb={:#x} range={:#x?} oas={}\n",
+            "UATPageTable::new_with_ttb: ttb={:#x} range={:#x?} ias={} oas={}\n",
             ttb,
             va_range,
+            ias,
             oas
         );
+        let ias_mask = Self::address_mask(ias)?;
+        let oas_mask = Self::address_mask(oas)?;
         if ttb & (UAT_PGMSK as PhysicalAddr) != 0 {
             return Err(EINVAL);
         }
@@ -285,7 +489,7 @@ impl UatPageTable {
             return Err(EINVAL);
         }
         // SAFETY: The TTB is should remain valid (if properly mapped), as it is bootloader-managed.
-        if unsafe { Page::borrow_phys(&ttb) }.is_none() {
+        if unsafe { Page::borrow_phys(&ttb) }.is_none() && foreign_table(ttb).is_err() {
             pr_err!(
                 "UATPageTable::new_with_ttb: ttb at {:#x} is not mapped (DT using no-map?)\n",
                 ttb
@@ -296,8 +500,10 @@ impl UatPageTable {
         Ok(UatPageTable {
             ttb,
             ttb_owned: false,
+            non_global: false,
             va_range,
-            oas_mask: (1u64 << oas) - 1,
+            ias_mask,
+            oas_mask,
         })
     }
 
@@ -333,10 +539,10 @@ impl UatPageTable {
             return Ok(());
         }
 
-        let mut iova = iova_range.start & UAT_IASMSK;
+        let mut iova = iova_range.start & self.ias_mask;
         let mut last_iova = iova;
         // Handle the case where iova_range.end is just at the top boundary of the IAS
-        let end = ((iova_range.end - 1) & UAT_IASMSK) + 1;
+        let end = ((iova_range.end - 1) & self.ias_mask) + 1;
 
         let mut pt_addr: [Option<PhysicalAddr>; UAT_LEVELS] = Default::default();
         pt_addr[UAT_LEVELS - 1] = Some(self.ttb);
@@ -373,12 +579,8 @@ impl UatPageTable {
                     );
                     let upidx = ((iova >> (UAT_PGBIT + (level + 1) * UAT_LVBIT) as u64) & UAT_LVMSK)
                         as usize;
-                    // SAFETY: Page table addresses are either allocated by us, or
-                    // firmware-managed and safe to borrow a struct page from.
-                    let upt = unsafe { Page::borrow_phys_unchecked(&phys) };
-                    mod_pr_debug!("UATPageTable::with_pages: borrowed phys {:#x}\n", phys);
                     pt_addr[level] =
-                        upt.with_pointer_into_page(upidx * PTE_SIZE, PTE_SIZE, |p| {
+                        with_table(phys, upidx * PTE_SIZE, PTE_SIZE, |p| {
                             let uptep = p as *const _ as *const Pte;
                             // SAFETY: with_pointer_into_page() ensures the pointer is valid,
                             // and our index is aligned so it is safe to deref as an AtomicU64.
@@ -435,10 +637,7 @@ impl UatPageTable {
                 count,
                 iova
             );
-            // SAFETY: Page table addresses are either allocated by us, or
-            // firmware-managed and safe to borrow a struct page from.
-            let pt = unsafe { Page::borrow_phys_unchecked(&phys) };
-            pt.with_pointer_into_page(idx * PTE_SIZE, count * PTE_SIZE, |p| {
+            with_table(phys, idx * PTE_SIZE, count * PTE_SIZE, |p| {
                 let ptep = p as *const _ as *const Pte;
                 // SAFETY: We know this is a valid pointer to PTEs and the range is valid and
                 // checked by with_pointer_into_page().
@@ -473,14 +672,38 @@ impl UatPageTable {
         self.with_pages(iova_range, true, false, |_, _| Ok(()))
     }
 
-    fn pte_bits(&self) -> u64 {
-        if self.ttb_owned {
-            // Owned page tables are userspace, so non-global
-            PTE_TYPE_LEAF_TABLE | UAT_NON_GLOBAL
-        } else {
-            // The sole non-owned page table is kernelspace, so global
-            PTE_TYPE_LEAF_TABLE
+    /// Read the leaf PTE for `iova` without allocating or changing any page
+    /// table. The returned physical address has the UAT page offset and PTE
+    /// attribute bits removed.
+    pub(crate) fn leaf_pte(&mut self, iova: u64) -> Result<Option<(u64, u64)>> {
+        let start = iova & !(UAT_PGMSK as u64);
+        let end = start.checked_add(UAT_PGSZ as u64).ok_or(EINVAL)?;
+        if start < self.va_range.start || end > self.va_range.end {
+            return Err(EINVAL);
         }
+
+        let mut value = None;
+        let oas_mask = self.oas_mask;
+        self.with_pages(start..end, false, false, |base, ptes| {
+            if base != start || ptes.len() != 1 {
+                return Err(EIO);
+            }
+            let pte = ptes[0].load(Ordering::Relaxed);
+            if pte & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE {
+                value = Some((pte, pte & oas_mask & !(UAT_PGMSK as u64)));
+            }
+            Ok(())
+        })?;
+        Ok(value)
+    }
+
+    fn pte_bits(&self) -> u64 {
+        PTE_TYPE_LEAF_TABLE
+            | if self.non_global {
+                UAT_NON_GLOBAL
+            } else {
+                0
+            }
     }
 
     pub(crate) fn map_pages(
@@ -545,6 +768,28 @@ impl UatPageTable {
         })
     }
 
+    /// Read-only: whether every page of `iova_range` has a leaf PTE whose
+    /// protection bits equal one of `prots`. Allocates and changes nothing.
+    pub(crate) fn pages_have_prot(&mut self, iova_range: Range<u64>, prots: &[Prot]) -> Result<bool> {
+        let pages = (iova_range.end.saturating_sub(iova_range.start) >> UAT_PGBIT) as usize;
+        let mut matched = 0usize;
+        self.with_pages(iova_range, false, false, |_, ptes| {
+            for pte in ptes {
+                let ptev = pte.load(Ordering::Relaxed);
+                if ptev & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE
+                    && prots
+                        .iter()
+                        .any(|p| ptev & UAT_PROT_BITS == p.as_pte() & UAT_PROT_BITS)
+                {
+                    matched += 1;
+                }
+            }
+            Ok(())
+        })?;
+        // with_pages skips ranges without a page table, so count the matches.
+        Ok(matched == pages)
+    }
+
     pub(crate) fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
         mod_pr_debug!("UATPageTable::unmap_pages: {:#x?}\n", iova_range);
         self.with_pages(iova_range, false, false, |iova, ptes| {
@@ -565,7 +810,7 @@ impl UatPageTable {
     pub(crate) fn dump_pages(&mut self, iova_range: Range<u64>) -> Result<KVVec<DumpedPage>> {
         let mut pages = KVVec::new();
         let oas_mask = self.oas_mask;
-        let iova_base = self.va_range.start & !UAT_IASMSK;
+        let iova_base = self.va_range.start & !self.ias_mask;
         self.with_pages(iova_range, false, false, |iova, ptes| {
             let iova = iova | iova_base;
             for (idx, ppte) in ptes.iter().enumerate() {

@@ -687,6 +687,33 @@ impl<T, U: Allocation<T>> GpuArray<T, U> {
         // SAFETY: self.raw / self.len are valid per the type invariant
         unsafe { slice::from_raw_parts_mut(self.raw, self.len) }
     }
+
+    /// Volatile store of element `index` through a shared reference, for
+    /// firmware-shared tables whose elements have one exclusive host owner.
+    ///
+    /// # Safety
+    ///
+    /// No other CPU context may write element `index` concurrently, and no
+    /// Rust reference to that element may be live.
+    pub(crate) unsafe fn write_volatile_at(&self, index: usize, value: T) -> Result {
+        if index >= self.len {
+            return Err(EINVAL);
+        }
+        // SAFETY: bounds checked above; `raw` is valid per the type
+        // invariant; exclusivity is the caller's contract.
+        unsafe { self.raw.add(index).write_volatile(value) };
+        Ok(())
+    }
+
+    /// Volatile load of element `index` (firmware may update it).
+    pub(crate) fn read_volatile_at(&self, index: usize) -> Result<T> {
+        if index >= self.len {
+            return Err(EINVAL);
+        }
+        // SAFETY: bounds checked above; `raw` is valid per the type
+        // invariant; T is plain firmware data.
+        Ok(unsafe { self.raw.add(index).read_volatile() })
+    }
 }
 
 impl<T, U: Allocation<T>> Deref for GpuArray<T, U> {

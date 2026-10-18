@@ -15,6 +15,7 @@ pub(crate) mod t600x;
 pub(crate) mod t602x;
 pub(crate) mod t8103;
 pub(crate) mod t8112;
+pub(crate) mod t8122;
 
 /// GPU generation enumeration. Note: Part of the UABI.
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -22,6 +23,9 @@ pub(crate) mod t8112;
 pub(crate) enum GpuGen {
     G13 = 13,
     G14 = 14,
+    // Generation-7 identity is exposed only for the T8122 preflight path.
+    // The driver refuses before firmware start / DRM registration.
+    G15 = 15,
 }
 
 /// GPU variant enumeration. Note: Part of the UABI.
@@ -70,6 +74,17 @@ pub(crate) enum GpuCore {
     G14S = 16,
     G14C = 17,
     G14D = 18, // Split out, unlike G13D
+    // Exact Apple kAGXGPUCoreName[] indices from the G15 host driver.
+    // These are firmware/core ABI IDs only; adding them does not enable
+    // generation-7 runtime matching or extend the public GpuGen UABI.
+    #[allow(dead_code)]
+    G15M = 19,
+    #[allow(dead_code)]
+    G15PAgx2 = 20, // Apple string: G15P_AGX2
+    G15P = 21,
+    G15G = 22,
+    G15S = 23,
+    G15C = 24,
 }
 
 /// GPU revision ID. Note: Part of the firmware ABI.
@@ -100,6 +115,16 @@ impl PState {
     pub(crate) fn max_volt_mv(&self) -> u32 {
         *self.volt_mv.iter().max().expect("No voltages")
     }
+}
+
+/// A G15 firmware performance level: the ADT states sharing one voltage.
+///
+/// G15 firmware indexes its DVFS tables by voltage level, not by ADT state.
+/// `lo` and `hi` are indices into `PwrConfig::perf_states`.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct PerfLevel {
+    pub(crate) lo: usize,
+    pub(crate) hi: usize,
 }
 
 /// A power zone definition (we have no idea what this is but Apple puts them in the DT).
@@ -209,7 +234,9 @@ pub(crate) struct HwConfig {
 
     /// Base clock used used for timekeeping.
     pub(crate) base_clock_hz: u32,
-    /// Output address space for the UAT on this SoC.
+    /// Input (GPU virtual) address space for the UAT on this SoC.
+    pub(crate) uat_ias: u32,
+    /// Output (physical) address space for the UAT on this SoC.
     pub(crate) uat_oas: u32,
     /// Number of dies on this SoC.
     pub(crate) num_dies: u32,
@@ -358,6 +385,8 @@ pub(crate) struct CsAfrPwrConfig {
 pub(crate) struct PwrConfig {
     /// GPU performance state list.
     pub(crate) perf_states: KVec<PState>,
+    /// G15 voltage levels over `perf_states`; empty on other generations.
+    pub(crate) levels: KVec<PerfLevel>,
     /// GPU power zone list.
     pub(crate) power_zones: KVec<PowerZone>,
 
@@ -465,7 +494,7 @@ impl PwrConfig {
     ) -> Result<KVec<PState>> {
         let mut perf_states = KVec::new();
 
-        let node = dev.as_ref().of_node().ok_or(EIO)?;
+        let node = dev.as_ref().as_ref().of_node().ok_or(EIO)?;
         let opps = node.parse_phandle(name, 0).ok_or(EIO)?;
 
         for opp in opps.children() {
@@ -518,7 +547,7 @@ impl PwrConfig {
     /// Load the GPU power configuration from the device tree.
     pub(crate) fn load(dev: &AsahiDevice, cfg: &HwConfig) -> Result<PwrConfig> {
         let perf_states = Self::load_opp(dev, c_str!("operating-points-v2"), cfg, true)?;
-        let node = dev.as_ref().of_node().ok_or(EIO)?;
+        let node = dev.as_ref().as_ref().of_node().ok_or(EIO)?;
 
         macro_rules! prop {
             ($prop:expr, $default:expr) => {{
@@ -583,6 +612,30 @@ impl PwrConfig {
 
         let power_sample_period: u32 = prop!("apple,power-sample-period");
 
+        let mut levels: KVec<PerfLevel> = KVec::new();
+        if cfg.gpu_gen == GpuGen::G15 {
+            for (i, ps) in perf_states.iter().enumerate() {
+                match levels.last_mut() {
+                    Some(l) if perf_states[l.hi].max_volt_mv() == ps.max_volt_mv() => l.hi = i,
+                    _ => levels.push(PerfLevel { lo: i, hi: i }, GFP_KERNEL)?,
+                }
+            }
+        }
+        let perf_max_pstate = if levels.is_empty() {
+            perf_states.len() as u32 - 1
+        } else {
+            levels.len() as u32 - 1
+        };
+        // On G15 the base pstate is a firmware level index as well.
+        let adt_base_pstate: u32 = prop!("apple,perf-base-pstate", 1);
+        let perf_base_pstate = match levels
+            .iter()
+            .position(|l| (l.lo..=l.hi).contains(&(adt_base_pstate as usize)))
+        {
+            Some(level) => level as u32,
+            None => adt_base_pstate,
+        };
+
         Ok(PwrConfig {
             core_leak_coef,
             sram_leak_coef,
@@ -590,8 +643,8 @@ impl PwrConfig {
             max_power_mw: perf_states.iter().map(|a| a.pwr_mw).max().unwrap(),
             max_freq_mhz: perf_states.iter().map(|a| a.freq_hz).max().unwrap() / 1_000_000,
 
-            perf_base_pstate: prop!("apple,perf-base-pstate", 1),
-            perf_max_pstate: perf_states.len() as u32 - 1,
+            perf_base_pstate,
+            perf_max_pstate,
             min_sram_microvolt: prop!("apple,min-sram-microvolt"),
 
             avg_power_filter_tc_ms: prop!("apple,avg-power-filter-tc-ms"),
@@ -602,7 +655,11 @@ impl PwrConfig {
             fast_die0_integral_gain: prop!("apple,fast-die0-integral-gain"),
             fast_die0_proportional_gain: prop!("apple,fast-die0-proportional-gain"),
             fast_die0_prop_tgt_delta: prop!("apple,fast-die0-prop-tgt-delta", 0),
-            fast_die0_release_temp: prop!("apple,fast-die0-release-temp", 80),
+            // J613's ADT has no release temperature and native G15 leaves it 0.
+            fast_die0_release_temp: prop!(
+                "apple,fast-die0-release-temp",
+                if cfg.gpu_gen == GpuGen::G15 { 0 } else { 80 }
+            ),
             fender_idle_off_delay_ms: prop!("apple,fender-idle-off-delay-ms", 40),
             fw_early_wake_timeout_ms: prop!("apple,fw-early-wake-timeout-ms", 5),
             idle_off_delay_ms: prop!("apple,idle-off-delay-ms", 2),
@@ -646,12 +703,31 @@ impl PwrConfig {
             se_reset_criteria: prop!("apple,se-reset-criteria", 50),
 
             perf_states,
+            levels,
             power_zones,
             csafr,
         })
     }
 
     pub(crate) fn max_frequency_khz(&self) -> u32 {
-        self.perf_states[self.perf_max_pstate as usize].freq_hz / 1000
+        let ps = match self.levels.last() {
+            Some(level) => level.hi,
+            None => self.perf_max_pstate as usize,
+        };
+        self.perf_states[ps].freq_hz / 1000
+    }
+
+    /// The ADT state backing firmware perf state `i`: a level's highest
+    /// state on G15, the state itself elsewhere.
+    pub(crate) fn fw_pstate(&self, i: usize) -> &PState {
+        match self.levels.get(i) {
+            Some(level) => &self.perf_states[level.hi],
+            None => &self.perf_states[i],
+        }
+    }
+
+    /// Number of firmware perf states.
+    pub(crate) fn fw_pstate_count(&self) -> usize {
+        self.perf_max_pstate as usize + 1
     }
 }

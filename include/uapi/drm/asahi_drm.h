@@ -93,6 +93,26 @@ enum drm_asahi_ioctl_id {
 
 	/** @DRM_ASAHI_SUBMIT: Submit commands to a queue. */
 	DRM_ASAHI_SUBMIT,
+
+	/**
+	 * @DRM_ASAHI_G15_READBACK: Private J613 experiment. Copy the output of
+	 * the last completed G15 user launch, or the render target of the last
+	 * completed G15 user render, on a queue.
+	 */
+	DRM_ASAHI_G15_READBACK,
+
+	/**
+	 * @DRM_ASAHI_G15_BRIDGE: Private J613 experiment (I09 R8b). Install or
+	 * remove the device's bridge render bundle. Root only.
+	 */
+	DRM_ASAHI_G15_BRIDGE,
+
+	/**
+	 * @DRM_ASAHI_G15_OPT_IN: Private J613 experiment. A client declares
+	 * that it speaks the experimental G15 submission contract. On G15,
+	 * DRM_IOCTL_ASAHI_SUBMIT is ENODEV for a file that has not.
+	 */
+	DRM_ASAHI_G15_OPT_IN,
 };
 
 #define DRM_ASAHI_MAX_CLUSTERS	64
@@ -191,6 +211,35 @@ struct drm_asahi_params_global {
 	 * seconds, rather than hardcoding a particular firmware's rate.
 	 */
 	__u64 command_timestamp_frequency_hz;
+
+	/**
+	 * @usc_window_start: Start of the VA window where VM_BIND may map
+	 * shader code and everything a shader fetches through the USC, or 0
+	 * if the GPU uses the ordinary user range for that.
+	 *
+	 * G15 USC fetches use a fixed base of 1 TiB plus a 32-bit offset,
+	 * whatever the queue's usc_exec_base, so shader code, entry programs
+	 * and the tables they load must lie in
+	 * [@usc_window_start, @usc_window_end), outside [@vm_start, @vm_end).
+	 */
+	__u64 usc_window_start;
+
+	/** @usc_window_end: End (exclusive) of the USC window, or 0. */
+	__u64 usc_window_end;
+
+	/**
+	 * @render_context_start: Start of the part of the G15 render-context
+	 * aperture userspace may use for VDM streams and PPP state, or 0.
+	 *
+	 * G15 VDM and PPP State pointers are offsets from a fixed render-state
+	 * base (DRM_ASAHI_G15_RENDER_CONTEXT_START), so those objects must lie
+	 * in [@render_context_start, @render_context_end). The kernel keeps the
+	 * aperture below @render_context_start for its own render windows.
+	 */
+	__u64 render_context_start;
+
+	/** @render_context_end: End (exclusive) of that part, or 0. */
+	__u64 render_context_end;
 };
 
 /**
@@ -790,6 +839,15 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING = (1U << 2),
 
 	/**
+	 * @DRM_ASAHI_RENDER_HAS_LOAD_CLEAR: At least one attachment is cleared
+	 * by the initial render operation.
+	 *
+	 * This is distinct from @DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES: a clear
+	 * may be present even when empty tiles do not need to be processed.
+	 */
+	DRM_ASAHI_RENDER_HAS_LOAD_CLEAR = (1U << 3),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth
@@ -1107,6 +1165,28 @@ struct drm_asahi_cmd_render {
 
 	/** @ts_frag: Timestamps for the fragment portion of the render */
 	struct drm_asahi_timestamps ts_frag;
+
+	/**
+	 * @depth_level_offset: Byte offset of the selected mip level within the
+	 * depth image plane, excluding any array-layer offset.
+	 */
+	__u64 depth_level_offset;
+
+	/**
+	 * @stencil_level_offset: Byte offset of the selected mip level within the
+	 * stencil image plane, excluding any array-layer offset.
+	 */
+	__u64 stencil_level_offset;
+
+	/**
+	 * @eot_state_loader: GPU address of the end-of-tile state-loader program.
+	 *
+	 * Newer GPU generations can execute a small I/O-to-register state-loader
+	 * program before the EOT USC program. The address is 64-byte aligned.
+	 * Older generations ignore this field. Since render commands are
+	 * size-versioned, older userspace that omits it is read as zero.
+	 */
+	__u64 eot_state_loader;
 };
 
 /**
@@ -1168,6 +1248,467 @@ struct drm_asahi_get_time {
  *
  * Return: An IOCTL number to be passed to ioctl() from userspace.
  */
+/*
+ * Private J613 G15 experiment: user-supplied compute launches.
+ *
+ * Set DRM_ASAHI_COMPUTE_G15_USER_LAUNCH in drm_asahi_cmd_compute.flags and
+ * put a userspace pointer to a struct drm_asahi_g15_launch in
+ * cdm_ctrl_stream_base. All other compute fields stay zero. The driver copies
+ * the program into its own range-5 allocations, applies the relocations,
+ * fills the binding table, and writes the output to a per-queue buffer that
+ * DRM_IOCTL_ASAHI_G15_READBACK returns. One launch may be in flight per queue.
+ */
+#define DRM_ASAHI_COMPUTE_G15_USER_LAUNCH (1U << 31)
+
+#define DRM_ASAHI_G15_LAUNCH_VERSION 1
+#define DRM_ASAHI_G15_MAX_CDM 0x100
+#define DRM_ASAHI_G15_MAX_ENTRY 0x100
+#define DRM_ASAHI_G15_MAX_BODY 0xc00
+#define DRM_ASAHI_G15_MAX_STATICS 0x100
+#define DRM_ASAHI_G15_MAX_PARAMS 0x100
+#define DRM_ASAHI_G15_MAX_RELOCS 16
+#define DRM_ASAHI_G15_MAX_BINDINGS 8
+#define DRM_ASAHI_G15_MAX_OUTPUT 0x100000
+
+/* Relocation sections */
+#define DRM_ASAHI_G15_SECTION_CDM 0
+#define DRM_ASAHI_G15_SECTION_ENTRY 1
+#define DRM_ASAHI_G15_SECTION_BODY 2
+
+/* Relocation kinds; the value is base address + addend */
+#define DRM_ASAHI_G15_RELOC_MOVIMM_LO 1   /* 8-byte mov_imm reg, value[31:0] */
+#define DRM_ASAHI_G15_RELOC_MOVIMM_HI 2   /* 8-byte mov_imm reg, value[63:32] */
+#define DRM_ASAHI_G15_RELOC_SHADER 3      /* 5 bytes: value >> 7 (LoadShader) */
+#define DRM_ASAHI_G15_RELOC_CDM_ENTRY 4   /* CDM entry qword; keeps bits 15:0 */
+#define DRM_ASAHI_G15_RELOC_CALL 5        /* 10-byte call to value */
+/* 12-byte preamble launch: bytes 5..10 hold the address; bits 5:0 kept */
+#define DRM_ASAHI_G15_RELOC_PREAMBLE 6
+
+/* Relocation and binding bases */
+#define DRM_ASAHI_G15_BASE_OUTPUT 0
+#define DRM_ASAHI_G15_BASE_PARAMS 1
+#define DRM_ASAHI_G15_BASE_BINDINGS 2
+#define DRM_ASAHI_G15_BASE_STATICS 3
+#define DRM_ASAHI_G15_BASE_BODY 4
+#define DRM_ASAHI_G15_BASE_ENTRY 5
+#define DRM_ASAHI_G15_BASE_PROFILE_HELPER 6
+
+struct drm_asahi_g15_reloc {
+	__u8 section;
+	__u8 kind;
+	__u8 reg;
+	__u8 base;
+	__u16 offset;
+	__u16 pad;
+	__s64 addend;
+};
+
+struct drm_asahi_g15_launch {
+	__u32 version;
+	__u32 cdm_len;
+	__u32 entry_len;
+	__u32 body_len;
+	__u32 statics_len;
+	__u32 params_len;
+	__u32 reloc_count;
+	__u32 binding_count;
+	/** @output_size: bytes the shader may write, <= DRM_ASAHI_G15_MAX_OUTPUT */
+	__u32 output_size;
+	/** @canary: 32-bit fill written to the whole output before submission */
+	__u32 canary;
+	__u8 bindings[DRM_ASAHI_G15_MAX_BINDINGS];
+	__u8 cdm[DRM_ASAHI_G15_MAX_CDM];
+	__u8 entry[DRM_ASAHI_G15_MAX_ENTRY];
+	__u8 body[DRM_ASAHI_G15_MAX_BODY];
+	__u8 statics[DRM_ASAHI_G15_MAX_STATICS];
+	__u8 params[DRM_ASAHI_G15_MAX_PARAMS];
+	struct drm_asahi_g15_reloc relocs[DRM_ASAHI_G15_MAX_RELOCS];
+};
+
+struct drm_asahi_g15_readback {
+	/** @queue_id: queue that ran the launch */
+	__u32 queue_id;
+	/**
+	 * @size: bytes to copy, <= the launch output_size or the render
+	 * target's height * stride
+	 */
+	__u32 size;
+	/** @pointer: userspace destination */
+	__u64 pointer;
+	/** @seq: out: 1-based count of completed user launches on this queue */
+	__u64 seq;
+	/** @gpu_start: out: firmware start timestamp, GPU ticks */
+	__u64 gpu_start;
+	/** @gpu_end: out: firmware end timestamp, GPU ticks */
+	__u64 gpu_end;
+	/** @status: out: 0 on success, else a negative errno from the job */
+	__s32 status;
+	__u32 pad;
+};
+
+/*
+ * Private J613 G15 experiment: user-supplied render passes.
+ *
+ * Submit one DRM_ASAHI_CMD_RENDER whose flags are exactly
+ * DRM_ASAHI_RENDER_G15_USER and whose vdm_ctrl_stream_base holds a userspace
+ * pointer to a struct drm_asahi_g15_render. Every other drm_asahi_cmd_render
+ * field is zero. This is a diagnostic interface for replaying one captured
+ * pass (g15-render-bundle-v1), not the Mesa render UAPI.
+ *
+ * The struct carries only user payloads: VDM/PPP streams, USC words and code,
+ * PBE descriptors and uniforms. Each payload is a section of the @data blob.
+ * The driver copies every section into its own allocation, chosen by role,
+ * and applies the relocations, which may target another section or the
+ * driver-owned render target. Commands, SKU streams, register lists, TVB, PM,
+ * event and UMA objects are built by the driver and are never user bytes.
+ *
+ * The driver owns the render target (width x height, RGBA8Unorm, one sample,
+ * one layer, @stride bytes per row) per queue, fills it with @canary before
+ * submission, and DRM_IOCTL_ASAHI_G15_READBACK copies it after completion.
+ * One user launch or render may be in flight per queue.
+ *
+ * Validation fails with EINVAL on: a version other than
+ * DRM_ASAHI_G15_RENDER_VERSION; @size smaller than the struct, or larger with
+ * nonzero bytes past it; any nonzero flags, pad or reserved field; any limit
+ * below exceeded; a section out of @data, unsorted, overlapping or with
+ * nonzero bytes between sections; an unknown or repeated unique role; a
+ * missing required role; a relocation outside its section, overlapping
+ * another, with an unknown target or encoding, or whose patched bits are not
+ * zero in the payload.
+ */
+#define DRM_ASAHI_RENDER_G15_USER (1U << 31)
+
+#define DRM_ASAHI_G15_RENDER_VERSION 2
+#define DRM_ASAHI_G15_RENDER_MAX_SECTIONS 32
+#define DRM_ASAHI_G15_RENDER_MAX_RELOCS 64
+#define DRM_ASAHI_G15_RENDER_MAX_DATA 0x1000000
+#define DRM_ASAHI_G15_RENDER_MAX_DIM 512
+/* Largest accepted size; bytes past sizeof(struct drm_asahi_g15_render) MBZ */
+#define DRM_ASAHI_G15_RENDER_MAX_SIZE 0x1000
+/* Largest accepted kernel profile blob, see @kernel_profile */
+#define DRM_ASAHI_G15_RENDER_MAX_PROFILE 0x40000
+
+/* Render target formats */
+#define DRM_ASAHI_G15_RENDER_FORMAT_RGBA8_UNORM 1
+
+/*
+ * Section roles. Code roles (and USC words, which the streams address as USC
+ * offsets) go to the USC range; the rest go to driver data memory. Roles are
+ * unique unless marked repeatable. VDM is required.
+ */
+#define DRM_ASAHI_G15_RENDER_ROLE_VDM 1        /* VDM control stream, data */
+#define DRM_ASAHI_G15_RENDER_ROLE_PPP 2        /* PPP state, data */
+#define DRM_ASAHI_G15_RENDER_ROLE_VS_USC 3     /* vertex USC words, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_VS_CODE 4    /* vertex shader code, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_FS_USC 5     /* fragment USC words, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_FS_CODE 6    /* fragment shader code, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_BG_USC 7     /* background USC words, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_BG_CODE 8    /* background program, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_EOT_USC 9    /* end-of-tile USC words, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_EOT_CODE 10  /* end-of-tile program, USC */
+#define DRM_ASAHI_G15_RENDER_ROLE_PBE 11       /* PBE descriptors, data */
+#define DRM_ASAHI_G15_RENDER_ROLE_UNIFORMS 12  /* uniforms, data, repeatable */
+#define DRM_ASAHI_G15_RENDER_ROLE_AUX_DATA 13  /* other payload, data, repeatable */
+#define DRM_ASAHI_G15_RENDER_ROLE_AUX_CODE 14  /* other code, USC, repeatable */
+#define DRM_ASAHI_G15_RENDER_ROLE_AUX_DATA_RW 15 /* other payload, RW data, repeatable */
+
+/*
+ * Section flags.
+ *
+ * FIXED_VA: map the section at exactly @native_va instead of a driver-chosen
+ * address (bundle sections[].placement == "fixed_native"), so absolute
+ * references inside captured code stay valid. @native_va and @length must
+ * be 16 KiB (UAT page) aligned. Code and USC roles must lie in eGartRange 5
+ * [RANGE5_START, RANGE5_END); VDM in eGartRange 1 [RANGE1_START, RANGE1_END);
+ * other data roles in either. Fixed sections must not overlap each other
+ * (EINVAL) or anything already mapped in the VM (EBUSY), and the native
+ * placement class from the kernel profile must match the Linux heap that
+ * covers the address (EINVAL). Relocations that target a fixed section
+ * resolve to @native_va.
+ */
+#define DRM_ASAHI_G15_RENDER_SECTION_FIXED_VA (1U << 0)
+#define DRM_ASAHI_G15_RENDER_FIXED_RANGE1_START 0x1000000000ULL
+#define DRM_ASAHI_G15_RENDER_FIXED_RANGE1_END 0x6c00000000ULL
+#define DRM_ASAHI_G15_RENDER_FIXED_RANGE5_START 0x10000000000ULL
+#define DRM_ASAHI_G15_RENDER_FIXED_RANGE5_END 0x30000000000ULL
+#define DRM_ASAHI_G15_RENDER_FIXED_ALIGN 0x4000
+
+/*
+ * Relocation targets: a section index below section_count, or one of these.
+ * USC_EXEC_BASE is the queue's usc_exec_base and is valid only as a bitfield
+ * base.
+ */
+#define DRM_ASAHI_G15_RENDER_TARGET_RENDER_TARGET 0x100
+#define DRM_ASAHI_G15_RENDER_TARGET_USC_EXEC_BASE 0x101
+#define DRM_ASAHI_G15_RENDER_TARGET_NONE 0xffff
+
+/*
+ * Relocation encodings. A is the target GPU address plus addend.
+ * FULL_ADDRESS: write A as a little-endian word of @width bytes; A must fit.
+ *   address_shift, field_shift, base, mask MBZ; base_target is NONE.
+ * BITFIELD: v = (A - B) >> address_shift, where B is the address of
+ *   base_target or, when base_target is NONE, the literal @base. A >= B, the
+ *   low address_shift bits of A - B are zero, @mask has no bits below
+ *   field_shift, and v << field_shift fits in @mask without losing bits;
+ *   then word = (word & ~mask) | (v << field_shift).
+ * In both, the patched bits (all @width bytes, or @mask) must be zero in the
+ * submitted section; other bits are kept. Two relocations may touch the same
+ * bytes only as disjoint masks of one word with equal offset and width.
+ */
+#define DRM_ASAHI_G15_RENDER_RELOC_FULL_ADDRESS 1
+#define DRM_ASAHI_G15_RENDER_RELOC_BITFIELD 2
+
+struct drm_asahi_g15_render_section {
+	/** @role: DRM_ASAHI_G15_RENDER_ROLE_* */
+	__u16 role;
+	/** @flags: 0 or DRM_ASAHI_G15_RENDER_SECTION_FIXED_VA */
+	__u16 flags;
+	/** @align: 0 or a power of two up to 0x4000; at least the role minimum is used */
+	__u32 align;
+	/** @offset: byte offset in drm_asahi_g15_render.data, 16-byte aligned */
+	__u32 offset;
+	/** @length: bytes, nonzero */
+	__u32 length;
+	/**
+	 * @native_va: GPU address in the native capture; the mapped address
+	 * with DRM_ASAHI_G15_RENDER_SECTION_FIXED_VA, informational otherwise
+	 */
+	__u64 native_va;
+};
+
+struct drm_asahi_g15_render_reloc {
+	/** @section: index of the section being patched */
+	__u8 section;
+	/** @encoding: DRM_ASAHI_G15_RENDER_RELOC_* */
+	__u8 encoding;
+	/** @width: 4 or 8 bytes */
+	__u8 width;
+	/** @address_shift: BITFIELD right shift of A - B, < 64 */
+	__u8 address_shift;
+	/** @field_shift: BITFIELD left shift into the word, < 8 * width */
+	__u8 field_shift;
+	/** @pad: MBZ */
+	__u8 pad;
+	/** @target: section index or DRM_ASAHI_G15_RENDER_TARGET_RENDER_TARGET */
+	__u16 target;
+	/** @offset: byte offset of the word in the section; may be unaligned */
+	__u32 offset;
+	/** @base_target: BITFIELD base: section, RENDER_TARGET, USC_EXEC_BASE or NONE */
+	__u16 base_target;
+	/** @pad2: MBZ */
+	__u16 pad2;
+	/** @addend: signed byte addend applied to the target address */
+	__s64 addend;
+	/** @base: BITFIELD literal base when base_target is NONE, else MBZ */
+	__u64 base;
+	/** @mask: BITFIELD bits replaced in the word, nonzero, within width */
+	__u64 mask;
+};
+
+struct drm_asahi_g15_render {
+	/** @version: DRM_ASAHI_G15_RENDER_VERSION */
+	__u32 version;
+	/** @size: sizeof(struct drm_asahi_g15_render) or more, see above */
+	__u32 size;
+	/** @flags: MBZ */
+	__u32 flags;
+	/** @format: DRM_ASAHI_G15_RENDER_FORMAT_* */
+	__u32 format;
+	/** @width: render target width in pixels, 1..DRM_ASAHI_G15_RENDER_MAX_DIM */
+	__u16 width;
+	/** @height: render target height in pixels, 1..DRM_ASAHI_G15_RENDER_MAX_DIM */
+	__u16 height;
+	/** @stride: bytes per row, width * 4; height * stride <= DRM_ASAHI_G15_MAX_OUTPUT */
+	__u32 stride;
+	/** @canary: 32-bit fill written to the render target before submission */
+	__u32 canary;
+	/** @section_count: entries in @sections, 1..DRM_ASAHI_G15_RENDER_MAX_SECTIONS */
+	__u32 section_count;
+	/** @clear_color: RGBA clear color as IEEE-754 single bit patterns */
+	__u32 clear_color[4];
+	/** @reloc_count: entries in @relocs, <= DRM_ASAHI_G15_RENDER_MAX_RELOCS */
+	__u32 reloc_count;
+	/** @data_size: bytes in @data, <= DRM_ASAHI_G15_RENDER_MAX_DATA */
+	__u32 data_size;
+	/** @sections: userspace pointer to section_count drm_asahi_g15_render_section */
+	__u64 sections;
+	/** @relocs: userspace pointer to reloc_count drm_asahi_g15_render_reloc */
+	__u64 relocs;
+	/** @data: userspace pointer to the section bytes */
+	__u64 data;
+	/**
+	 * @kernel_profile: userspace pointer to the kernel part of the
+	 * g15-render-bundle-v1 profile, a "G15KPRF1" blob (layout in
+	 * drivers/gpu/drm/asahi/render_profile.rs). It carries the native
+	 * register lists, SKU and command templates, resource placement and
+	 * TA/3D channel constructor values the driver builds its own objects
+	 * from. The driver validates it like every other input; it is never
+	 * mapped or published as is.
+	 */
+	__u64 kernel_profile;
+	/** @kernel_profile_size: bytes, 1..DRM_ASAHI_G15_RENDER_MAX_PROFILE */
+	__u32 kernel_profile_size;
+	/** @pad: MBZ */
+	__u32 pad;
+};
+
+/*
+ * Private J613 G15 experiment (I09 R1): a user render whose VDM control
+ * stream lives in a user BO. Experimental and G15-only; not the Mesa UAPI.
+ *
+ * Set DRM_ASAHI_RENDER_G15_HYBRID together with DRM_ASAHI_RENDER_G15_USER
+ * (flags exactly both) and submit a struct drm_asahi_g15_cmd_render_hybrid
+ * (header size == its sizeof). @render.vdm_ctrl_stream_base is then the GPU
+ * VA of the VDM control stream, and @g15_render the userspace pointer to the
+ * struct drm_asahi_g15_render, which must not carry a VDM section. Every
+ * other @render field is zero. Everything else is still built from the
+ * kernel profile; the driver writes TA VDM_CTRL_STREAM_BASE as the stream's
+ * offset from DRM_ASAHI_G15_RENDER_CONTEXT_START.
+ *
+ * [base, base + DRM_ASAHI_G15_RENDER_HYBRID_VDM_SPAN) must lie in the render
+ * context aperture [CONTEXT_START, CONTEXT_END), outside the VM's kernel
+ * range and the profile's native VA windows, and be bound with
+ * DRM_ASAHI_BIND_READ; base must be 4-byte aligned. Otherwise the submit
+ * fails with EINVAL before anything is published. Only with the asahi module
+ * parameter g15_render_user_vdm=1; otherwise ENODEV.
+ */
+#define DRM_ASAHI_RENDER_G15_HYBRID (1U << 30)
+#define DRM_ASAHI_G15_RENDER_CONTEXT_START 0x1000000000ULL
+#define DRM_ASAHI_G15_RENDER_CONTEXT_END 0x1100000000ULL
+/* I09 R8: below this the aperture holds the kernel's render windows. */
+#define DRM_ASAHI_G15_RENDER_CONTEXT_USER_START 0x1004000000ULL
+#define DRM_ASAHI_G15_RENDER_HYBRID_VDM_SPAN 0x4000
+
+struct drm_asahi_g15_cmd_render_hybrid {
+	/** @render: flags G15_USER | G15_HYBRID, vdm_ctrl_stream_base, rest 0 */
+	struct drm_asahi_cmd_render render;
+	/** @g15_render: userspace pointer to a struct drm_asahi_g15_render */
+	__u64 g15_render;
+};
+
+/*
+ * Private J613 G15 experiment (I09 R5): a HYBRID render whose render target
+ * is a user BO. Experimental and G15-only; not the Mesa UAPI.
+ *
+ * Set DRM_ASAHI_RENDER_G15_USER_RT together with G15_USER and G15_HYBRID
+ * (flags exactly the three) and submit a struct
+ * drm_asahi_g15_cmd_render_hybrid_rt (header size == its sizeof); @hybrid is
+ * then read as for a plain HYBRID command. The driver allocates no render
+ * target of its own (the profile's render_target RESOURCE and rt_native_va
+ * VALUE are not used) and fills no canary: the user payload (its PBE and
+ * texture descriptors) must address the target at @rt_base itself. The
+ * driver only checks the range: @rt_base is DRM_ASAHI_G15_RENDER_USER_RT_ALIGN
+ * aligned, @rt_size holds at least the drm_asahi_g15_render height * stride
+ * and at most DRM_ASAHI_G15_RENDER_USER_RT_MAX_SIZE bytes, and
+ * [rt_base, rt_base + rt_size) lies in the VM_BIND range (the user range or
+ * the USC window), clear of the VM's kernel range and the profile's native VA
+ * windows, bound with DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE. Otherwise
+ * EINVAL before anything is published.
+ *
+ * Completion is reported through the out-sync fence only, which carries an
+ * error when the firmware transport did not retire both commands cleanly;
+ * DRM_IOCTL_ASAHI_G15_READBACK has no output for such a job (EINVAL). Only
+ * with the asahi module parameters g15_render_user_vdm=1 and
+ * g15_render_user_rt=1; otherwise ENODEV.
+ */
+#define DRM_ASAHI_RENDER_G15_USER_RT (1U << 29)
+#define DRM_ASAHI_G15_RENDER_USER_RT_ALIGN 16
+#define DRM_ASAHI_G15_RENDER_USER_RT_MAX_SIZE 0x10000000
+
+struct drm_asahi_g15_cmd_render_hybrid_rt {
+	/** @hybrid: flags G15_USER | G15_HYBRID | G15_USER_RT, else as HYBRID */
+	struct drm_asahi_g15_cmd_render_hybrid hybrid;
+	/** @rt_base: GPU VA of the render target */
+	__u64 rt_base;
+	/** @rt_size: bytes of the render target mapping the driver checks */
+	__u64 rt_size;
+};
+
+/*
+ * Private J613 G15 experiment (I09 R3): ISP/PPP/ZLS register values from
+ * the render command. Experimental and G15-only; not the Mesa UAPI.
+ *
+ * Set DRM_ASAHI_RENDER_G15_USER_REGS on a HYBRID command (with or without
+ * G15_USER_RT; the command struct is unchanged). These struct
+ * drm_asahi_cmd_render fields may then be nonzero, and the driver writes
+ * them over the kernel profile's native register values:
+ *
+ *   isp_merge_upper_x, isp_merge_upper_y   3D 0x15131, 0x15139
+ *   ppp_ctrl                               TA 0x10121
+ *   zls_ctrl                               3D 0x15319
+ *   ppp_multisamplectl                     3D 0x10019 and TA 0x10139
+ *   isp_bgobjdepth, isp_bgobjvals          3D 0x15301, 0x15309
+ *   width_px, height_px                    3D 0x15211 (height << 32 | width)
+ *
+ * width_px and height_px must be 1..DRM_ASAHI_G15_RENDER_MAX_DIM and layers
+ * must be 1 (no layer register is taken from the command yet). Every other
+ * field stays zero. Every other register, the scissor and depth-bias bases
+ * among them, still comes from the profile. A field whose register the
+ * profile does not carry as a native value fails the submit with EINVAL.
+ * Only with the asahi module parameters g15_render_user_vdm=1 and
+ * g15_render_user_regs=1; otherwise ENODEV.
+ */
+#define DRM_ASAHI_RENDER_G15_USER_REGS (1U << 28)
+
+/*
+ * J613 G15 (G2): a plain render whose tile lists may run past byte 0x40 of a
+ * 128-byte chunk (Mesa sets it for renders over its safe primitive count).
+ * The kernel then publishes the 3D command only after the TA completes and
+ * rewrites such lists into chunks the fragment pass can consume. A hint:
+ * renders without it run as before.
+ */
+#define DRM_ASAHI_RENDER_G15_LONG_LISTS (1U << 27)
+
+/*
+ * Private J613 G15 experiment (I09 R8b): a bridge for Mesa's plain render.
+ * Experimental and G15-only; it lasts until the driver builds G15 render
+ * passes without a kernel profile (I09 R9).
+ *
+ * Root installs one bundle per device with DRM_IOCTL_ASAHI_G15_BRIDGE:
+ * @render points at a struct drm_asahi_g15_render in the shape a HYBRID
+ * render with G15_USER_RT takes (no vdm section; the render target named
+ * only through RENDER_TARGET relocations). A null @render removes it. The
+ * driver validates and copies the whole bundle, profile included, at once.
+ *
+ * Then a drm_asahi_cmd_render whose flags have no DRM_ASAHI_RENDER_G15_*
+ * bit (Mesa's command, the trailing level offsets and eot_state_loader may
+ * be absent) runs on a copy of the bundle: its vdm_ctrl_stream_base is the
+ * VDM stream (as for HYBRID), its first SET_FRAGMENT_ATTACHMENTS entry is
+ * the render target (as G15_USER_RT's rt_base/rt_size) and its register
+ * fields are taken as with G15_USER_REGS. VERTEX_SCRATCH, helper programs,
+ * samplers and timestamps are ENODEV. Its scissor, depth bias, ZLS
+ * buffers, background, end-of-tile and partial programs are ignored: the
+ * bundle's are used. Only with the asahi module parameters
+ * g15_render_user_vdm=1, g15_render_user_rt=1, g15_render_user_regs=1,
+ * g15_render_mesa_shape=1 and g15_render_bridge=1, and an installed bundle;
+ * otherwise ENODEV.
+ */
+struct drm_asahi_g15_bridge {
+	/** @render: userspace pointer to a struct drm_asahi_g15_render, or 0 */
+	__u64 render;
+	/** @flags: MBZ */
+	__u32 flags;
+	/** @pad: MBZ */
+	__u32 pad;
+};
+
+/*
+ * Private J613 G15 experiment: per-client opt-in. G15 support is partial and
+ * submits that the experimental driver does not understand can fault the
+ * GPU, so a G15 client must first call DRM_IOCTL_ASAHI_G15_OPT_IN with
+ * @version DRM_ASAHI_G15_OPT_IN_VERSION; until then every SUBMIT on the
+ * file is ENODEV and reaches no queue. A stock client never calls it. The
+ * opt-in lasts for the file. ENODEV on other generations.
+ */
+#define DRM_ASAHI_G15_OPT_IN_VERSION 1
+
+struct drm_asahi_g15_opt_in {
+	/** @version: DRM_ASAHI_G15_OPT_IN_VERSION */
+	__u32 version;
+	/** @flags: MBZ */
+	__u32 flags;
+};
+
 #define DRM_IOCTL_ASAHI(__access, __id, __type) \
 	DRM_IO ## __access(DRM_COMMAND_BASE + DRM_ASAHI_ ## __id, \
 			   struct drm_asahi_ ## __type)
@@ -1185,6 +1726,9 @@ enum {
 	DRM_IOCTL_ASAHI_QUEUE_CREATE     = DRM_IOCTL_ASAHI(WR, QUEUE_CREATE, queue_create),
 	DRM_IOCTL_ASAHI_QUEUE_DESTROY    = DRM_IOCTL_ASAHI(W, QUEUE_DESTROY, queue_destroy),
 	DRM_IOCTL_ASAHI_SUBMIT           = DRM_IOCTL_ASAHI(W, SUBMIT, submit),
+	DRM_IOCTL_ASAHI_G15_READBACK     = DRM_IOCTL_ASAHI(WR, G15_READBACK, g15_readback),
+	DRM_IOCTL_ASAHI_G15_BRIDGE       = DRM_IOCTL_ASAHI(W, G15_BRIDGE, g15_bridge),
+	DRM_IOCTL_ASAHI_G15_OPT_IN       = DRM_IOCTL_ASAHI(W, G15_OPT_IN, g15_opt_in),
 };
 
 #if defined(__cplusplus)

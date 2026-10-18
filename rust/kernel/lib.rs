@@ -78,6 +78,8 @@ pub mod cpufreq;
 pub mod cpumask;
 pub mod cred;
 pub mod debugfs;
+#[cfg(CONFIG_DEV_COREDUMP)]
+pub mod devcoredump;
 pub mod device;
 pub mod device_id;
 pub mod devres;
@@ -105,6 +107,7 @@ pub mod iio;
 pub mod impl_flags;
 pub mod init;
 pub mod interop;
+pub mod iosys_map;
 pub mod io;
 pub mod ioctl;
 pub mod iommu;
