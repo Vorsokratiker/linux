@@ -379,6 +379,43 @@ static const struct of_device_id apple_dcp_id_tbl[] = {
 	{},
 };
 
+static bool apple_dcp_listed_by(struct device_node *master, struct device_node *dcp)
+{
+	struct of_phandle_iterator it;
+	int err;
+
+	of_for_each_phandle(&it, err, master, "m3gpu,dcps", NULL, 0) {
+		if (it.node == dcp) {
+			of_node_put(it.node);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * A display-subsystem node with "m3gpu,dcps" drives only the DCPs it lists,
+ * as a DRM device of its own; one without it drives every DCP no other node
+ * lists. This gives a DCP enabled at runtime (j613_dispext_overlay) a device
+ * while the boot-time one keeps running: that one's component match and
+ * DART streams are fixed at its probe.
+ */
+static bool apple_dcp_selected(struct device *dev, struct device_node *dcp)
+{
+	struct device_node *np;
+
+	if (of_property_present(dev->of_node, "m3gpu,dcps"))
+		return apple_dcp_listed_by(dev->of_node, dcp);
+
+	for_each_compatible_node(np, NULL, "apple,display-subsystem") {
+		if (np != dev->of_node && apple_dcp_listed_by(np, dcp)) {
+			of_node_put(np);
+			return false;
+		}
+	}
+	return true;
+}
+
 static int apple_drm_init_dcp(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
@@ -387,17 +424,15 @@ static int apple_drm_init_dcp(struct device *dev)
 	u64 timeout;
 	int i, ret, num_dcp = 0;
 
+	/* The iterator drops each node's reference itself. */
 	for_each_matching_node(np, apple_dcp_id_tbl) {
 		bool dcp_ext;
-		if (!of_device_is_available(np)) {
-			of_node_put(np);
+		if (!of_device_is_available(np) || !apple_dcp_selected(dev, np))
 			continue;
-		}
 		dcp_ext = of_device_is_compatible(np, "apple,dcpext") ||
 		          of_property_present(np, "phys");
 
 		dcp[num_dcp] = of_find_device_by_node(np);
-		of_node_put(np);
 		if (!dcp[num_dcp])
 			continue;
 
@@ -445,17 +480,21 @@ static int apple_drm_init_dcp(struct device *dev)
 static int apple_drm_init(struct device *dev)
 {
 	struct apple_drm_private *apple;
-	struct resource fb_r;
+	struct resource fb_r = {};
 	resource_size_t fb_size;
+	/* A device for listed DCPs only has no boot framebuffer to take over. */
+	bool boot_fb = !of_property_present(dev->of_node, "m3gpu,dcps");
 	int ret;
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(42));
 	if (ret)
 		return ret;
 
-	ret = apple_get_fb_resource(dev, "framebuffer", &fb_r);
-	if (ret)
-		return ret;
+	if (boot_fb) {
+		ret = apple_get_fb_resource(dev, "framebuffer", &fb_r);
+		if (ret)
+			return ret;
+	}
 
 	apple = devm_drm_dev_alloc(dev, &apple_drm_driver,
 				   struct apple_drm_private, drm);
@@ -498,12 +537,14 @@ static int apple_drm_init(struct device *dev)
 
 	drm_mode_config_reset(&apple->drm);
 
-	fb_size = fb_r.end - fb_r.start + 1;
-	ret = aperture_remove_conflicting_devices(fb_r.start, fb_size,
-						  apple_drm_driver.name);
-	if (ret) {
-		dev_err(dev, "Failed remove fb: %d\n", ret);
-		goto err_unbind;
+	if (boot_fb) {
+		fb_size = fb_r.end - fb_r.start + 1;
+		ret = aperture_remove_conflicting_devices(fb_r.start, fb_size,
+							  apple_drm_driver.name);
+		if (ret) {
+			dev_err(dev, "Failed remove fb: %d\n", ret);
+			goto err_unbind;
+		}
 	}
 
 	ret = drm_dev_register(&apple->drm, 0);
@@ -552,8 +593,9 @@ static int add_dcp_components(struct device *dev,
 	struct device_node *np, *endpoint, *port;
 	int num = 0;
 
+	/* The iterator drops each node's reference itself. */
 	for_each_matching_node(np, apple_dcp_id_tbl) {
-		if (of_device_is_available(np)) {
+		if (of_device_is_available(np) && apple_dcp_selected(dev, np)) {
 			drm_of_component_match_add(dev, matchptr,
 						   component_compare_of, np);
 			num++;
@@ -586,7 +628,6 @@ static int add_dcp_components(struct device *dev,
 				of_node_put(port);
 			}
 		}
-		of_node_put(np);
 	}
 
 	return num;

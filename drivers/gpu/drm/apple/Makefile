@@ -18,3 +18,8 @@ appledrm-y += plane.o
 appledrm-$(CONFIG_TRACING) += trace.o
 
 obj-$(CONFIG_DRM_APPLE) += appledrm.o
+
+# J613 external display bring-up scaffolding (needs a live, editable tree)
+ifdef CONFIG_OF_DYNAMIC
+obj-$(CONFIG_DRM_APPLE) += j613_dispext_overlay.o
+endif

@@ -276,5 +276,6 @@ bool dcp_has_panel(struct apple_dcp *dcp);
 #define DCP_AUDIO_MAX_CHANS 15
 
 extern bool dcp_soft_poweroff;
+extern bool dcp_soft_poweroff_ext;
 
 #endif /* __APPLE_DCP_INTERNAL_H__ */

@@ -90,6 +90,8 @@ struct apple_dpxbar_hw {
 	unsigned int n_ufp;
 	u32 tunable;
 	const struct mux_control_ops *ops;
+	/* the T602x-style register interface has no 0xc00 tunable */
+	bool no_tunable;
 };
 
 struct apple_dpxbar {
@@ -166,7 +168,7 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 
 		dpxbar_clear32(dpxbar, T602X_FIFO_RD_UNK_EN, prev_dispext_bit);
 		dpxbar_clear32(dpxbar, T602X_FIFO_WR_DPTX_CLK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, T602X_REG_00C, prev_dispext_bit_en);
+		dpxbar_clear32(dpxbar, T602X_REG_00C, prev_dispext_bit);
 
 		dpxbar_clear32(dpxbar, T602X_REG_01C, 0x100);
 
@@ -178,7 +180,7 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 		dpxbar_set32(dpxbar, T602X_FIFO_WR_N_CLK_EN, prev_dispext_bit);
 		dpxbar_set32(dpxbar, T602X_REG_014, 0x4);
 
-		dpxbar_set32(dpxbar, FIFO_RD_PCLK1_EN, 0x100);
+		dpxbar_set32(dpxbar, T602X_FIFO_RD_PCLK2_EN, 0x100);
 
 		dpxbar->selected_dispext[index] = -1;
 	}
@@ -386,7 +388,7 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	if (IS_ERR(dpxbar->regs))
 		return PTR_ERR(dpxbar->regs);
 
-	if (!of_device_is_compatible(dev->of_node, "apple,t6020-display-crossbar")) {
+	if (!hw->no_tunable) {
 		readl(dpxbar->regs + UNK_TUNABLE);
 		writel(hw->tunable, dpxbar->regs + UNK_TUNABLE);
 		readl(dpxbar->regs + UNK_TUNABLE);
@@ -426,6 +428,17 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
 	.n_ufp = 9,
 	.ops = &apple_dpxbar_t602x_ops,
+	.no_tunable = true,
+};
+
+/*
+ * M3 (t8122): the ADT's atc0-dpxbar/atc1-dpxbar are "atc-dpxbar,t602x" with
+ * no tunables, and display-crossbar0 has ufp-count = 4 (J613, macOS 14.7).
+ */
+static const struct apple_dpxbar_hw apple_dpxbar_hw_t8122 = {
+	.n_ufp = 4,
+	.ops = &apple_dpxbar_t602x_ops,
+	.no_tunable = true,
 };
 
 static const struct of_device_id apple_dpxbar_ids[] = {
@@ -444,6 +457,10 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 	{
 		.compatible = "apple,t6020-display-crossbar",
 		.data = &apple_dpxbar_hw_t6020,
+	},
+	{
+		.compatible = "apple,t8122-display-crossbar",
+		.data = &apple_dpxbar_hw_t8122,
 	},
 	{}
 };

@@ -327,6 +327,9 @@ struct tps6598x {
 	struct delayed_work	wq_poll;
 
 	const struct tipd_data *data;
+
+	/* the controller was not in S0 when the driver probed (asleep since boot) */
+	bool woke_at_probe;
 };
 
 /* TPS_REG_USB4_STATUS */
@@ -382,6 +385,11 @@ struct cd321x {
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct usb_pd_identity cur_partner_identity;
+
+	/* DP alt-mode HPD forwarded to the DRM connector (cd321x_dp_hpd_work) */
+	struct work_struct hpd_work;
+	bool dp_hpd;
+	u32 dp_logged;
 };
 
 struct sn201202x {

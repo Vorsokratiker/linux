@@ -20,6 +20,7 @@
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
+#include <drm/drm_connector.h>
 
 #include "tps6598x.h"
 #include "trace.h"
@@ -662,6 +663,78 @@ static void cd321x_typec_update_mode(struct tps6598x *tps, struct cd321x_status 
 	cd321x->state.data = NULL;
 }
 
+/*
+ * The controller firmware enters DisplayPort alt mode on its own and no
+ * partner altmode is registered, so the typec DisplayPort driver never runs
+ * and nothing reports the sink's HPD to DRM. Forward it as an out-of-band
+ * hotplug event to the device named by the connector node's "displayport"
+ * property. The property is looked up per event, so one added at runtime
+ * (j613_dispext_overlay) takes effect from the next PD event without
+ * rebinding; without it, only the DP status is logged.
+ */
+static bool cd321x_dp_hpd_level(const struct cd321x_status *st)
+{
+	if (!(st->status & TPS_STATUS_PLUG_PRESENT) ||
+	    !(st->data_status & TPS_DATA_STATUS_DP_CONNECTION))
+		return false;
+
+	return (st->data_status & CD321X_DATA_STATUS_HPD_LEVEL) ||
+	       (le32_to_cpu(st->dp_sid_status.status_rx) & DP_STATUS_HPD_STATE);
+}
+
+static void cd321x_dp_hpd_work(struct work_struct *work)
+{
+	struct cd321x *cd321x = container_of(work, struct cd321x, hpd_work);
+	struct device *dev = cd321x->tps.dev;
+	bool hpd = READ_ONCE(cd321x->dp_hpd);
+	struct fwnode_handle *con, *dp;
+
+	con = device_get_named_child_node(dev, "connector");
+	if (!con)
+		return;
+	dp = fwnode_find_reference(con, "displayport", 0);
+	fwnode_handle_put(con);
+	if (IS_ERR(dp))
+		return;
+
+	dev_dbg(dev, "DP HPD %s, notifying %pfw\n", hpd ? "high" : "low", dp);
+#if IS_REACHABLE(CONFIG_DRM)
+	drm_connector_oob_hotplug_event(dp, hpd ? connector_status_connected :
+						  connector_status_disconnected);
+#endif
+	fwnode_handle_put(dp);
+}
+
+static void cd321x_update_dp_hpd(struct cd321x *cd321x, const struct cd321x_status *st,
+				 bool hpd)
+{
+	u32 dp = st->data_status & (TPS_DATA_STATUS_DP_CONNECTION |
+				    TPS_DATA_STATUS_DP_PIN_ASSIGNMENT_MASK |
+				    TPS_DATA_STATUS_USB3_CONNECTION |
+				    CD321X_DATA_STATUS_HPD_IRQ |
+				    CD321X_DATA_STATUS_HPD_LEVEL);
+
+	if (dp != cd321x->dp_logged) {
+		/* Spec pin assignment index: E F C D A - B - */
+		static const char pins[] = "EFCDA?B?";
+
+		cd321x->dp_logged = dp;
+		dev_dbg(cd321x->tps.dev,
+			"data status 0x%08x: DP %s, pins %c, HPD level %d irq %d, DP status rx 0x%08x\n",
+			st->data_status,
+			dp & TPS_DATA_STATUS_DP_CONNECTION ? "on" : "off",
+			pins[TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT(st->data_status) & 7],
+			!!(dp & CD321X_DATA_STATUS_HPD_LEVEL),
+			!!(dp & CD321X_DATA_STATUS_HPD_IRQ),
+			le32_to_cpu(st->dp_sid_status.status_rx));
+	}
+
+	if (hpd == READ_ONCE(cd321x->dp_hpd))
+		return;
+	WRITE_ONCE(cd321x->dp_hpd, hpd);
+	schedule_work(&cd321x->hpd_work);
+}
+
 static void cd321x_update_work(struct work_struct *work)
 {
 	struct cd321x *cd321x = container_of(to_delayed_work(work),
@@ -737,8 +810,10 @@ static void cd321x_update_work(struct work_struct *work)
 	power_supply_changed(tps->psy);
 
 	/* If the plug is disconnected, we are done */
-	if (!new_connected)
+	if (!new_connected) {
+		cd321x_update_dp_hpd(cd321x, &st, false);
 		return;
+	}
 
 	/* Set up partner if we were previously disconnected (or changed). */
 	if (!tps->partner) {
@@ -765,6 +840,9 @@ static void cd321x_update_work(struct work_struct *work)
 
 	/* Update the TypeC MUX/PHY state */
 	cd321x_typec_update_mode(tps, &st);
+
+	/* After the PHY switch, so the link can train once DRM sees HPD */
+	cd321x_update_dp_hpd(cd321x, &st, cd321x_dp_hpd_level(&st));
 
 	/* Launch the USB role switch */
 	usb_role_switch_set_role(tps->role_sw, new_role);
@@ -1206,6 +1284,7 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	int ret;
 
 	INIT_DELAYED_WORK(&cd321x->update_work, cd321x_update_work);
+	INIT_WORK(&cd321x->hpd_work, cd321x_dp_hpd_work);
 
 	ret = tps6598x_register_port(tps, fwnode);
 	if (ret)
@@ -1680,6 +1759,7 @@ static void cd321x_remove(struct tps6598x *tps)
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
 	cancel_delayed_work_sync(&cd321x->update_work);
+	cancel_work_sync(&cd321x->hpd_work);
 }
 
 int tipd_init(struct tps6598x *tps)
@@ -1703,9 +1783,29 @@ int tipd_init(struct tps6598x *tps)
 	}
 
 	if (tps->data->switch_power_state) {
+		u8 ps;
+
+		if (!tps6598x_read8(tps, TPS_REG_SYSTEM_POWER_STATE, &ps))
+			tps->woke_at_probe = ps != TPS_SYSTEM_POWER_STATE_S0;
 		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 		if (ret)
 			return ret;
+	}
+
+	/*
+	 * A controller still asleep at probe (not in S0) keeps the events it
+	 * latched while asleep, and with them pending it never enters DP alt
+	 * mode for a partner attached at power-on: an HDMI adapter stays
+	 * USB-only until replugged. Clear them once it is awake, as m1n1 does
+	 * when it wakes the controllers itself.
+	 */
+	if (tps->woke_at_probe) {
+		u8 events[11];
+
+		memset(events, 0xff, sizeof(events));
+		ret = tps6598x_block_write(tps, TPS_REG_INT_CLEAR1, events, sizeof(events));
+		if (ret)
+			dev_warn(tps->dev, "clearing events latched while asleep failed: %d\n", ret);
 	}
 
 	/* Make sure the controller has application firmware running */

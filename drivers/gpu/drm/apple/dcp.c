@@ -582,6 +582,15 @@ bool dcp_soft_poweroff = true;
 module_param_named(soft_poweroff, dcp_soft_poweroff, bool, 0644);
 MODULE_PARM_DESC(soft_poweroff, "Blank the panel instead of powering down DCP firmware 14.7 (default: true)");
 
+/*
+ * External DCPs (no panel) on 14.7 have never run the full power-down here.
+ * soft_poweroff_ext gives them the same soft power-off: a black frame, with
+ * the firmware and the DP link left up.
+ */
+bool dcp_soft_poweroff_ext = true;
+module_param_named(soft_poweroff_ext, dcp_soft_poweroff_ext, bool, 0644);
+MODULE_PARM_DESC(soft_poweroff_ext, "With soft_poweroff, also skip the 14.7 power-down on external DCPs (default: true)");
+
 static void _dcp_poweroff(struct apple_dcp *dcp)
 {
 	switch (dcp->fw_compat) {

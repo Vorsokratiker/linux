@@ -472,8 +472,24 @@ static struct DCP_FW_NAME(dcp_map_reg_resp) dcpep_cb_map_reg(struct apple_dcp *d
 	} else {
 		struct resource *rsrc = dcp->disp_registers[req->index];
 #if DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0)
-		dma_addr_t dva = dma_map_resource(dcp->dev, rsrc->start, resource_size(rsrc),
-						  DMA_BIDIRECTIONAL, 0);
+		dma_addr_t dva;
+
+		/*
+		 * The bandwidth dashboard (PMGR scratch): macOS answers with the
+		 * physical address in the DVA field and a 4K length, and maps
+		 * nothing. The firmware's power-down writes dva + offset; with a
+		 * real DART mapping that write faults (no PTE) and the DCP crashes,
+		 * which made every DP unplug fatal on t8122 dcpext.
+		 */
+		if (dcp->disp_bw_scratch_index && req->index == dcp->disp_bw_scratch_index)
+			return (struct DCP_FW_NAME(dcp_map_reg_resp)){
+				.dva = rsrc->start,
+				.addr = rsrc->start,
+				.length = SZ_4K,
+			};
+
+		dva = dma_map_resource(dcp->dev, rsrc->start, resource_size(rsrc),
+				       DMA_BIDIRECTIONAL, 0);
 		WARN_ON(dva == DMA_MAPPING_ERROR);
 #endif
 
@@ -945,6 +961,17 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	swap_id = cookie->swap_id;
 	kref_put(&cookie->refcount, release_swap_cookie);
 	if (ret <= 0) {
+		/*
+		 * An external DCP powers its pipe down itself when the sink goes
+		 * away and then swallows swaps ("fControllerPowerState is 0"):
+		 * after an unplug the blanking swap never completes. That is not
+		 * a crash; marking it one fails every later atomic check, so the
+		 * next plug could not modeset.
+		 */
+		if (!dcp_has_panel(dcp) && dcp->connector && !dcp->connector->connected) {
+			dev_dbg(dcp->dev, "poweroff: blanking swap swallowed after unplug\n");
+			return;
+		}
 		dcp->crashed = true;
 		return;
 	}
@@ -952,7 +979,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	dev_dbg(dcp->dev, "%s: clear swap submitted: %u\n", __func__, swap_id);
 
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
-	if (dcp_soft_poweroff && dcp_has_panel(dcp)) {
+	if (dcp_soft_poweroff && (dcp_has_panel(dcp) || dcp_soft_poweroff_ext)) {
 		/*
 		 * The DCP stays on and keeps scanning out until the blanking
 		 * swap is on screen. DRM unmaps the old framebuffer as soon as

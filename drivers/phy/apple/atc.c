@@ -26,6 +26,7 @@
 #include <linux/bitfield.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/iopoll.h>
 #include <linux/lockdep.h>
 #include <linux/module.h>
@@ -457,6 +458,22 @@ enum atcphy_lane_mode {
 #define LPDPTX_TXTERM_CODEMSB 0x400
 #define LPDPTX_TXTERM_CODE GENMASK(9, 5)
 
+/*
+ * T8122 DP AUX lives in the core region (the ADT's atc-phyN core +0x16000 and
+ * +0x16400 entries); there is no separate lpdptx block. Bit names are
+ * unknown: the values replay macOS 14.8.9's sequence on J613.
+ */
+#define T8122_AUX_CFG 0x16000
+#define T8122_AUX_CFG_OFF BIT(0)
+#define T8122_AUX_PRE0 0x16008
+#define T8122_AUX_PRE1 0x1600c
+#define T8122_AUX_CTRL 0x16400
+#define T8122_AUX_CTRL_ON0 GENMASK(1, 0)
+#define T8122_AUX_CTRL_ON1 GENMASK(3, 2)
+#define T8122_AUX_CTRL_PWR GENMASK(9, 8)
+#define T8122_AUX_CTRL_PWR_ON 1
+#define T8122_AUX_CTRL_PWR_OFF 3
+
 /* pipehandler registers */
 #define PIPEHANDLER_OVERRIDE 0x00
 #define PIPEHANDLER_OVERRIDE_RXVALID BIT(0)
@@ -652,6 +669,9 @@ struct apple_atcphy {
 	const struct atcphy_hw *hw;
 	enum atcphy_mode mode;
 	int dp_link_rate;
+	bool t8122_aux_on;
+	struct delayed_work dp_off_work;
+	bool dp_off_pending;
 	bool swap_lanes;
 	bool pipehandler_up;
 
@@ -965,6 +985,10 @@ static void atcphy_apply_tunables(struct apple_atcphy *atcphy, enum atcphy_mode 
 		break;
 	}
 }
+
+static unsigned int dp_off_delay_ms = 1000;
+module_param(dp_off_delay_ms, uint, 0644);
+MODULE_PARM_DESC(dp_off_delay_ms, "T8122: delay before powering the PHY off after a DP mode ends, so the DCP can finish its link power-down (0 = immediate)");
 
 static int atcphy_pipehandler_lock(struct apple_atcphy *atcphy)
 {
@@ -1368,11 +1392,115 @@ static void atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode
 	}
 }
 
+enum t8122_dp_op { T8122_DP_RMW, T8122_DP_WR, T8122_DP_POLL };
+
+struct t8122_dp_step {
+	enum t8122_dp_op op;
+	u32 reg;
+	u32 a; /* RMW: clear, POLL: mask */
+	u32 b; /* RMW: set, WR: value, POLL: expected */
+};
+
+/*
+ * T8122 DisplayPort setup is not documented. These tables replay what macOS
+ * 14.8.9 writes on J613 with a USB-C to HDMI adapter (pin D, unswapped), as
+ * read-modify-write deltas taken from a hypervisor trace of the ATC1 PHY.
+ * Bit meanings are unknown; values are exact. RMW: clear a, set b.
+ */
+
+/* Lane preparation after AUX power-up, before the first link-rate change */
+static const struct t8122_dp_step t8122_dp_prep[] = {
+	{ T8122_DP_RMW, 0x07000, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x1401c, 0x00000000, 0x00c00000 },
+	{ T8122_DP_RMW, 0x14010, 0x00000000, 0x00000400 },
+	{ T8122_DP_RMW, 0x14004, 0x00000000, 0x20000000 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x14044, 0x00001000, 0x00000000 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x12030, 0x00000000, 0x00000800 },
+	{ T8122_DP_RMW, 0x120a8, 0x00000000, 0x00c00000 },
+	{ T8122_DP_RMW, 0x120a8, 0x00000000, 0x00040000 },
+	{ T8122_DP_RMW, 0x12068, 0x00000000, 0x00000040 },
+	{ T8122_DP_RMW, 0x12068, 0x00000000, 0x00000100 },
+	{ T8122_DP_RMW, 0x120d4, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x1206c, 0x00000000, 0x00000400 },
+	{ T8122_DP_RMW, 0x101d4, 0x00000000, 0x00000001 },
+	{ T8122_DP_RMW, 0x1206c, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x0000c, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x0000c, 0x00000000, 0x00000000 },
+};
+
+static int atcphy_t8122_dp_run(struct apple_atcphy *atcphy, const char *name,
+			       const struct t8122_dp_step *steps, size_t n)
+{
+	int ret;
+	u32 reg;
+
+	for (size_t i = 0; i < n; i++) {
+		const struct t8122_dp_step *s = &steps[i];
+
+		switch (s->op) {
+		case T8122_DP_RMW:
+			core_mask32(atcphy, s->reg, s->a, s->b);
+			udelay(10); /* the trace gives order, not settle times */
+			break;
+		case T8122_DP_WR:
+			writel(s->b, atcphy->regs.core + s->reg);
+			udelay(10);
+			break;
+		case T8122_DP_POLL:
+			ret = readl_poll_timeout(atcphy->regs.core + s->reg, reg,
+						 (reg & s->a) == s->b, 10, 10000);
+			if (ret) {
+				dev_err(atcphy->dev, "t8122 %s step %zu: %05x = %08x, want %08x/%08x\n",
+					name, i, s->reg, reg, s->a, s->b);
+				return ret;
+			}
+			break;
+		}
+	}
+
+	return 0;
+}
+
+static void atcphy_enable_dp_aux_t8122(struct apple_atcphy *atcphy)
+{
+	/* The ADT's AUX_TOP tunable: (0x8, 0x38, 0x8), (0xc, 0x1f, 0x0) */
+	core_mask32(atcphy, T8122_AUX_PRE0, GENMASK(5, 3), BIT(3));
+	core_clear32(atcphy, T8122_AUX_PRE1, GENMASK(4, 0));
+
+	core_set32(atcphy, T8122_AUX_CTRL, T8122_AUX_CTRL_ON0);
+	udelay(10);
+	core_set32(atcphy, T8122_AUX_CTRL, T8122_AUX_CTRL_ON1);
+	udelay(10);
+	core_mask32(atcphy, T8122_AUX_CTRL, T8122_AUX_CTRL_PWR,
+		    FIELD_PREP(T8122_AUX_CTRL_PWR, T8122_AUX_CTRL_PWR_ON));
+	core_clear32(atcphy, T8122_AUX_CFG, T8122_AUX_CFG_OFF);
+	atcphy->t8122_aux_on = true;
+
+	/* TX_DP_CTRL0 clocks and reset follow the PLL lock (t8122_dp_hbr2) */
+
+	/* lane preparation, macOS's next step after AUX */
+	if (!atcphy->swap_lanes)
+		atcphy_t8122_dp_run(atcphy, "prep", t8122_dp_prep, ARRAY_SIZE(t8122_dp_prep));
+
+	atcphy->dp_link_rate = -1;
+}
+
 static void atcphy_enable_dp_aux(struct apple_atcphy *atcphy)
 {
-	/* FIXME */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122)
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
+		atcphy_enable_dp_aux_t8122(atcphy);
 		return;
+	}
 
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N_OV);
@@ -1435,6 +1563,14 @@ static void atcphy_disable_dp_aux(struct apple_atcphy *atcphy)
 		udelay(10);
 		clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_BIG_IN);
 		udelay(10);
+	} else if (atcphy->t8122_aux_on) {
+		/* never touched before the first power-up (macOS doesn't either) */
+		atcphy->t8122_aux_on = false;
+		core_set32(atcphy, T8122_AUX_CFG, T8122_AUX_CFG_OFF);
+		core_mask32(atcphy, T8122_AUX_CTRL, T8122_AUX_CTRL_PWR,
+			    FIELD_PREP(T8122_AUX_CTRL_PWR, T8122_AUX_CTRL_PWR_OFF));
+		core_clear32(atcphy, T8122_AUX_CTRL, BIT(3));
+		core_clear32(atcphy, T8122_AUX_CTRL, BIT(1));
 	}
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_ENABLE);
@@ -1677,6 +1813,121 @@ static int atcphy_auspll_apb_command(struct apple_atcphy *atcphy, u32 command)
 	return 0;
 }
 
+/* HBR2: AUSPLL command at +0x2000, PLL lock at +0x7034, then the DP lane */
+static const struct t8122_dp_step t8122_dp_hbr2[] = {
+	{ T8122_DP_RMW, 0x07000, 0x00000000, 0x00000008 },
+	{ T8122_DP_RMW, 0x02000, 0x00000000, 0x10000001 },
+	{ T8122_DP_POLL, 0x02000, 0x00000002, 0x00000002 },
+	{ T8122_DP_RMW, 0x02000, 0x00000001, 0x00000018 },
+	{ T8122_DP_POLL, 0x02000, 0x00000002, 0x00000000 },
+	{ T8122_DP_RMW, 0x02200, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x02234, 0x00000001, 0x00000000 },
+	{ T8122_DP_RMW, 0x07000, 0x00000000, 0x00000490 },
+	{ T8122_DP_WR, 0x02080, 0x00000000, 0x1e0e01c2 },
+	{ T8122_DP_WR, 0x02084, 0x00000000, 0x07fffffe },
+	{ T8122_DP_WR, 0x02088, 0x00000000, 0x00554800 },
+	{ T8122_DP_RMW, 0x02208, 0x00180000, 0x00070000 },
+	{ T8122_DP_RMW, 0x02218, 0x00000000, 0x00000001 },
+	{ T8122_DP_RMW, 0x02200, 0x00000000, 0x00000008 },
+	{ T8122_DP_RMW, 0x02000, 0x00000018, 0x00000001 },
+	{ T8122_DP_POLL, 0x02000, 0x00000002, 0x00000002 },
+	{ T8122_DP_POLL, 0x07034, 0x00000008, 0x00000008 },
+	{ T8122_DP_RMW, 0x02000, 0x00000001, 0x00014000 },
+	{ T8122_DP_POLL, 0x02000, 0x00000002, 0x00000000 },
+	{ T8122_DP_RMW, 0x12064, 0x00000000, 0x00000008 },
+	{ T8122_DP_RMW, 0x07000, 0x00000000, 0x00000004 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000020 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000080 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000002 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000008 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000200, 0x00000000 },
+	{ T8122_DP_RMW, 0x0010c, 0x00000000, 0x00000800 },
+	{ T8122_DP_WR, 0x14044, 0x00000000, 0x0aafb800 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x01000000 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x04000000 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x00000300 },
+	{ T8122_DP_RMW, 0x14044, 0x00068000, 0x00000000 },
+	{ T8122_DP_RMW, 0x130d0, 0x00000000, 0x00100000 },
+	{ T8122_DP_RMW, 0x13050, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x130d4, 0x00000000, 0x10000000 },
+	{ T8122_DP_RMW, 0x130d0, 0x00001f80, 0x00000001 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x00100000 },
+	{ T8122_DP_RMW, 0x14044, 0x00000000, 0x00400000 },
+	{ T8122_DP_RMW, 0x14004, 0x00000000, 0x02000000 },
+	{ T8122_DP_RMW, 0x14004, 0x00000000, 0x10000000 },
+	{ T8122_DP_RMW, 0x1400c, 0x00000000, 0x04000000 },
+	{ T8122_DP_RMW, 0x14010, 0x00000000, 0x00000200 },
+	{ T8122_DP_RMW, 0x1401c, 0x00400000, 0x00000000 },
+	{ T8122_DP_RMW, 0x10160, 0x00000000, 0x00000001 },
+	{ T8122_DP_RMW, 0x101dc, 0x00000000, 0x00018000 },
+	{ T8122_DP_RMW, 0x120a4, 0x00000000, 0x00000002 },
+	{ T8122_DP_RMW, 0x120a8, 0x00000000, 0x00010000 },
+	{ T8122_DP_RMW, 0x1206c, 0x00000000, 0x00010000 },
+	{ T8122_DP_RMW, 0x120d4, 0x00000c00, 0x00121180 },
+	{ T8122_DP_RMW, 0x12064, 0x00000000, 0x0000b800 },
+	{ T8122_DP_RMW, 0x120d8, 0x00000000, 0x00000004 },
+	{ T8122_DP_RMW, 0x120dc, 0x00000008, 0x00000000 },
+	{ T8122_DP_RMW, 0x120d4, 0x00002000, 0x0000c000 },
+	{ T8122_DP_RMW, 0x0000c, 0x00000000, 0x00000020 },
+	{ T8122_DP_RMW, 0x0000c, 0x00000000, 0x00000080 },
+	{ T8122_DP_RMW, 0x0000c, 0x00000000, 0x00000002 },
+	{ T8122_DP_RMW, 0x0000c, 0x00000000, 0x00000008 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00000800 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00002000 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00000080 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00000200 },
+	{ T8122_DP_RMW, 0x00008, 0x00008000, 0x00000000 },
+	{ T8122_DP_RMW, 0x00008, 0x00000000, 0x00020000 },
+	{ T8122_DP_RMW, 0x1206c, 0x00000000, 0x00000800 },
+	{ T8122_DP_RMW, 0x101d4, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x101d4, 0x00000000, 0x00000002 },
+	{ T8122_DP_RMW, 0x1206c, 0x00000200, 0x00000000 },
+	{ T8122_DP_RMW, 0x120d4, 0x00000000, 0x00050000 },
+	{ T8122_DP_RMW, 0x120d8, 0x00000000, 0x00000001 },
+	{ T8122_DP_RMW, 0x120d4, 0x00040000, 0x00000000 },
+	{ T8122_DP_RMW, 0x12068, 0x00000000, 0x00000080 },
+	{ T8122_DP_RMW, 0x12068, 0x00000000, 0x00000020 },
+	{ T8122_DP_RMW, 0x120d8, 0x00000000, 0x00000002 },
+	{ T8122_DP_RMW, 0x120d8, 0x00000001, 0x00000000 },
+	{ T8122_DP_RMW, 0x120d8, 0x00000002, 0x00000000 },
+	{ T8122_DP_RMW, 0x120a8, 0x00000000, 0x00020000 },
+	{ T8122_DP_RMW, 0x1206c, 0x00000000, 0x00004000 },
+	{ T8122_DP_RMW, 0x10210, 0x00000000, 0x00000000 },
+	{ T8122_DP_RMW, 0x10248, 0x00000000, 0x10000000 },
+	{ T8122_DP_RMW, 0x10244, 0x00000000, 0x00000001 },
+	{ T8122_DP_RMW, 0x120a8, 0x00000000, 0x00200000 },
+	{ T8122_DP_RMW, 0x120a8, 0x00400000, 0x00000000 },
+	{ T8122_DP_RMW, 0x12030, 0x00000000, 0x00000400 },
+	{ T8122_DP_RMW, 0x07000, 0x00000001, 0x00000000 },
+};
+
+static int atcphy_dp_configure_t8122(struct apple_atcphy *atcphy, enum atcphy_dp_link_rate lr)
+{
+	int ret;
+
+	/* the table programs lane 1 as DP: the trace's (unswapped) orientation */
+	if (atcphy->swap_lanes) {
+		dev_err(atcphy->dev, "t8122: DP link setup only known for the unswapped orientation\n");
+		return -EINVAL;
+	}
+
+	if (lr != ATCPHY_DP_LINK_RATE_HBR2) {
+		dev_err(atcphy->dev, "t8122: only HBR2 link setup is known (asked %d)\n", lr);
+		return -EINVAL;
+	}
+
+	/* macOS enters with byte clock in reset, clocks enabled, no selectors */
+	core_mask32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, GENMASK(15, 0),
+		    DPRX_PCLK_ENABLE | DPTX_PCLK2_ENABLE | DPTX_PCLK1_ENABLE | DP_PMA_BYTECLK_RESET);
+
+	ret = atcphy_t8122_dp_run(atcphy, "hbr2", t8122_dp_hbr2, ARRAY_SIZE(t8122_dp_hbr2));
+	if (ret)
+		return ret;
+
+	atcphy->dp_link_rate = lr;
+	return 0;
+}
+
 static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_rate lr)
 {
 	const struct atcphy_dp_link_rate_configuration *cfg;
@@ -1690,6 +1941,9 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 
 	if (atcphy->dp_link_rate == lr)
 		return 0;
+
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122)
+		return atcphy_dp_configure_t8122(atcphy, lr);
 
 	ret = readl_poll_timeout(atcphy->regs.core + ACIOPHY_CMN_SHM_STS_REG0, reg,
 				 (reg & ACIOPHY_CMN_SHM_STS_REG0_CMD_READY), 10, 10000);
@@ -2022,6 +2276,12 @@ static const struct phy_ops apple_atc_usb2_phy_ops = {
 	.set_mode = atcphy_usb2_set_mode,
 };
 
+static bool atcphy_t8122_dp_active(struct apple_atcphy *atcphy)
+{
+	return atcphy->hw->gen == ATCPHY_GENERATION_T8122 &&
+	       atcphy_modes[atcphy->mode].enable_dp_aux;
+}
+
 static int atcphy_usb3_power_off(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
@@ -2034,6 +2294,14 @@ static int atcphy_usb3_power_off(struct phy *phy)
 		dev_warn(atcphy->dev, "Failed to switch pipe to dummy: %d", ret);
 
 	atcphy->pipehandler_up = false;
+
+	/*
+	 * T8122: the DCP may still drive DP through this PHY (tipd drops the USB
+	 * role before it reports HPD low). Powering off here kills the link
+	 * under the DCP; leave that to the mux leaving the DP mode.
+	 */
+	if (atcphy_t8122_dp_active(atcphy))
+		return 0;
 
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
@@ -2296,10 +2564,47 @@ static int atcphy_probe_switch(struct apple_atcphy *atcphy)
 	return devm_add_action_or_reset(atcphy->dev, atcphy_typec_switch_unregister, sw);
 }
 
+static const char *const atcphy_mode_names[] = {
+	[APPLE_ATCPHY_MODE_OFF] = "off",
+	[APPLE_ATCPHY_MODE_USB2] = "usb2",
+	[APPLE_ATCPHY_MODE_USB3] = "usb3",
+	[APPLE_ATCPHY_MODE_USB3_DP] = "usb3+dp",
+	[APPLE_ATCPHY_MODE_TBT] = "tbt",
+	[APPLE_ATCPHY_MODE_USB4] = "usb4",
+	[APPLE_ATCPHY_MODE_DP] = "dp",
+};
+
+static void atcphy_dp_off_work(struct work_struct *work)
+{
+	struct apple_atcphy *atcphy = container_of(to_delayed_work(work), struct apple_atcphy,
+						   dp_off_work);
+	enum atcphy_mode old_mode;
+	int ret;
+
+	guard(mutex)(&atcphy->lock);
+
+	if (!atcphy->dp_off_pending)
+		return;
+	atcphy->dp_off_pending = false;
+
+	/* USB took the port back or the mode already changed meanwhile */
+	if (atcphy->pipehandler_up || atcphy->mode == APPLE_ATCPHY_MODE_OFF) {
+		dev_dbg(atcphy->dev, "deferred off dropped: mode %s, pipehandler %s\n",
+			atcphy_mode_names[atcphy->mode], atcphy->pipehandler_up ? "up" : "down");
+		return;
+	}
+
+	old_mode = atcphy->mode;
+	ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+	dev_dbg(atcphy->dev, "mode %s -> off (deferred)%s\n", atcphy_mode_names[old_mode],
+		 ret ? " failed" : "");
+}
+
 static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
-	enum atcphy_mode target_mode;
+	enum atcphy_mode target_mode, old_mode;
+	int ret;
 
 	guard(mutex)(&atcphy->lock);
 
@@ -2353,8 +2658,25 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 		target_mode = APPLE_ATCPHY_MODE_OFF;
 	}
 
+	/*
+	 * A new request supersedes a pending deferred power-off; a worker
+	 * already waiting for the lock sees the cleared flag.
+	 */
+	atcphy->dp_off_pending = false;
+	cancel_delayed_work(&atcphy->dp_off_work);
+
 	if (atcphy->mode == target_mode)
 		return 0;
+	old_mode = atcphy->mode;
+
+	if (target_mode == APPLE_ATCPHY_MODE_OFF && atcphy_t8122_dp_active(atcphy) &&
+	    dp_off_delay_ms) {
+		dev_dbg(atcphy->dev, "mode %s -> off deferred %u ms for the DCP\n",
+			 atcphy_mode_names[old_mode], dp_off_delay_ms);
+		atcphy->dp_off_pending = true;
+		schedule_delayed_work(&atcphy->dp_off_work, msecs_to_jiffies(dp_off_delay_ms));
+		return 0;
+	}
 
 	/*
 	 * If the pipehandler is still/already up here there's a bug somewhere so make sure to
@@ -2362,7 +2684,10 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 	 * in the worst case the hardware will fall back to USB2-only.
 	 */
 	WARN_ON_ONCE(atcphy->pipehandler_up);
-	return atcphy_configure(atcphy, target_mode);
+	ret = atcphy_configure(atcphy, target_mode);
+	dev_dbg(atcphy->dev, "mode %s -> %s%s\n", atcphy_mode_names[old_mode],
+		 atcphy_mode_names[target_mode], ret ? " failed" : "");
+	return ret;
 }
 
 static void atcphy_typec_mux_unregister(void *data)
@@ -2508,6 +2833,11 @@ static int atcphy_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = atcphy_load_tunables(atcphy);
+	if (ret)
+		return ret;
+
+	/* after the MMIO and tunables, so devres cancels the work before freeing them */
+	ret = devm_delayed_work_autocancel(dev, &atcphy->dp_off_work, atcphy_dp_off_work);
 	if (ret)
 		return ret;
 
