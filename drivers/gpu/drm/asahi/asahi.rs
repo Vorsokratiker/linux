@@ -210,6 +210,10 @@ kernel::module_platform_driver! {
             default: 0,
             description: "G15 clock experiment: q4 +0x90 performance target written when g15_perf_boost=2",
         },
+        g15_ut_engagement: u32 {
+            default: 0,
+            description: "G15: q4 +0x7d0 UT engagement. Nonzero lets the firmware's clock-check limiter (HwDataA +0xbe0, limiter id 4) hold the GPU at the lowest performance state, about 4x slower compute. macOS writes 1 but runs at full speed; on Linux 0 is needed. Default 0",
+        },
         g15_evctl_clean: u32 {
             default: 0,
             description: "G15 F2 experiment: DC CVAC each reseeded event-control stamp and control block",
