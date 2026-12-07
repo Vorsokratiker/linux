@@ -1691,7 +1691,12 @@ impl<'a> InitDataBuilder::ver<'a> {
                 // accelerator +0x1e90/+0x1e8c. configureDevice establishes
                 // both as 100 before optional property overrides; exact J615
                 // omits both gpu-keepalive-* threshold properties.
-                ut_engagement_enabled_7d0: U32(1),
+                // G15 on Linux: with UT engaged the firmware's clock-check
+                // limiter keeps the GPU at its lowest performance state
+                // (measured 2026-12-05: 331 ms -> 84 ms for a 2048 matmul,
+                // idle draw unchanged at 3.4 W). g15_ut_engagement=1 is
+                // macOS's value.
+                ut_engagement_enabled_7d0: U32(*crate::module_parameters::g15_ut_engagement.value()),
                 clvr_engagement_enabled_7d4: U32(1),
                 gpu_keepalive_perf_mode_threshold_7d8: U32(100),
                 gpu_keepalive_off_mode_threshold_7dc: U32(100),

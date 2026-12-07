@@ -1258,7 +1258,7 @@ impl GpuManager::ver {
                     && raw.smart_idle_min_confidence_7c4.to_bits() == 0.7f32.to_bits()
                     && raw.smart_idle_high_confidence_7c8.to_bits() == 0.9f32.to_bits()
                     && raw.smart_idle_reset_iterations_7cc.0 == 6
-                    && raw.ut_engagement_enabled_7d0.0 == 1
+                    && raw.ut_engagement_enabled_7d0.0 == *crate::module_parameters::g15_ut_engagement.value()
                     && raw.clvr_engagement_enabled_7d4.0 == 1
                     && raw.gpu_keepalive_perf_mode_threshold_7d8.0 == 100
                     && raw.gpu_keepalive_off_mode_threshold_7dc.0 == 100
