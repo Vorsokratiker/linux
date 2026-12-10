@@ -2282,26 +2282,34 @@ impl QueueJob::ver {
                             }
                             _ => false,
                         });
-                let register_snapshot = payload.log_register_snapshot(dev.as_ref().as_ref());
-                dev_info!(
-                    dev.as_ref(),
-                    "T8122 G15 E251 WorkQueue completion job={} error={:?} selected_state={:?} result={:?} register_snapshot={:?}\n",
-                    job_id,
-                    error,
-                    selected_state,
-                    fixed_result,
-                    register_snapshot
-                );
-                dev_info!(
-                    dev.as_ref(),
-                    "J613 G15 configured completion evidence shader_required={:?} result={:#x?} transport_complete={} expected={:#x?} initial=0xffffffff verified={} ordinary={}\n",
-                    shader_required,
-                    fixed_result,
-                    transport_complete,
-                    expected_result,
-                    verified,
-                    ordinary
-                );
+                let register_snapshot = if crate::debug::g15_verbose() {
+                    payload.log_register_snapshot(dev.as_ref().as_ref())
+                } else {
+                    Ok(())
+                };
+                if crate::debug::g15_verbose() {
+                    dev_info!(
+                        dev.as_ref(),
+                        "T8122 G15 E251 WorkQueue completion job={} error={:?} selected_state={:?} result={:?} register_snapshot={:?}\n",
+                        job_id,
+                        error,
+                        selected_state,
+                        fixed_result,
+                        register_snapshot
+                    );
+                }
+                if crate::debug::g15_verbose() {
+                    dev_info!(
+                        dev.as_ref(),
+                        "J613 G15 configured completion evidence shader_required={:?} result={:#x?} transport_complete={} expected={:#x?} initial=0xffffffff verified={} ordinary={}\n",
+                        shader_required,
+                        fixed_result,
+                        transport_complete,
+                        expected_result,
+                        verified,
+                        ordinary
+                    );
+                }
                 if let Some(busy) = user_status {
                     let (start, end) = payload
                         .command

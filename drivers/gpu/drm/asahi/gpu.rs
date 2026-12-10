@@ -4014,15 +4014,17 @@ impl GpuManager::ver {
             let state_before = pipe.g15_state();
             let (completion, pipe_token) = job.run(&mut pipe)?;
             let state_after_put = pipe.g15_state();
-            dev_info!(
-                self.dev.as_ref(),
-                "T8122 G15 selected pipe {:?}/{} before={:?} after-put={:?} token={}\n",
-                pipe_type,
-                index,
-                state_before,
-                state_after_put,
-                pipe_token
-            );
+            if crate::debug::g15_verbose() {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "T8122 G15 selected pipe {:?}/{} before={:?} after-put={:?} token={}\n",
+                    pipe_type,
+                    index,
+                    state_before,
+                    state_after_put,
+                    pipe_token
+                );
+            }
 
             // ArmFirmware checks accelerator +0x622 after encoding the pipe
             // record. If the modeled state changed underneath this transaction,
@@ -4057,14 +4059,16 @@ impl GpuManager::ver {
             // through the stock-empty WorkQueue completion callback.
             let wait_result = pipe.wait_for(pipe_token);
             let state_after_wait = pipe.g15_state();
-            dev_info!(
-                self.dev.as_ref(),
-                "T8122 G15 selected pipe {:?}/{} wait={:?} final={:?}\n",
-                pipe_type,
-                index,
-                wait_result,
-                state_after_wait
-            );
+            if crate::debug::g15_verbose() {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "T8122 G15 selected pipe {:?}/{} wait={:?} final={:?}\n",
+                    pipe_type,
+                    index,
+                    wait_result,
+                    state_after_wait
+                );
+            }
             if let Err(err) = wait_result {
                 self.crashed.store(true, Ordering::Release);
                 dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4063 (submit path)\n");
@@ -4081,10 +4085,12 @@ impl GpuManager::ver {
                 dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4073 (submit path)\n");
                 return Err(err);
             }
-            dev_info!(
-                self.dev.as_ref(),
-                "T8122 G15 selected first RunWorkQueue accepted by scheduler; awaiting engine completion\n"
-            );
+            if crate::debug::g15_verbose() {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "T8122 G15 selected first RunWorkQueue accepted by scheduler; awaiting engine completion\n"
+                );
+            }
             // The completion callback now owns the release.
             rollback.dismiss();
             Ok(())

@@ -84,7 +84,7 @@ kernel::module_platform_driver! {
         },
         g15_render_trace: u32 {
             default: 0,
-            description: "G15 render (W8h): print a pr_emerg breadcrumb at every submit stage",
+            description: "G15 render (W8h): print a pr_emerg breadcrumb at every submit stage; also the per-job compute submit and completion lines (about 21 per job)",
         },
         g15_recovery: u32 {
             default: 0,
