@@ -239,8 +239,8 @@ kernel::module_platform_driver! {
             description: "G15 F2 experiment: with g15_persist_fixed=2, the sections (bit = index) cleared every render",
         },
         g15_persist_fixed: u32 {
-            default: 2,
-            description: "G15 F2: keep the R9 built-in fixed sections per VM instead of reserving them every render; 2 (default): clear every render under the device slot; 1: clear once (unsafe, experiment); 0: reserve every render",
+            default: 1,
+            description: "G15: keep the R9 built-in fixed sections per VM instead of reserving them every render; 1 (default): clear them once per VM (renders leave them zero, as on macOS); 2: also clear them before every render under the device slot (~235 us per render, the F2 containment before 0010); 0: reserve every render",
         },
         g15_zero_mode: u32 {
             default: 2,
