@@ -307,13 +307,20 @@ impl Drop for OpGuard {
 /// is a no-op, so each raise is undone exactly once.
 pub(crate) struct G15SubmissionReservation {
     armed: AtomicBool,
+    /// Row 15: armed under the held q4 count (nothing to lower on release).
+    held: AtomicBool,
 }
+
+/// Row 15: q4 +0x074 was raised once and stays raised (`g15_q4_hold`, or
+/// `g15_inflight` above 1 at any time since load).
+static G15_Q4_HELD: AtomicBool = AtomicBool::new(false);
 
 impl G15SubmissionReservation {
     pub(crate) fn new() -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
                 armed: AtomicBool::new(false),
+                held: AtomicBool::new(false),
             },
             GFP_KERNEL,
         )?)
@@ -2916,6 +2923,26 @@ impl GpuManager::ver {
                 c.completion_errors.load(Ordering::Relaxed)
             )?;
             writeln!(f, "recoveries={}", c.recoveries.load(Ordering::Relaxed))?;
+            writeln!(
+                f,
+                "inflight_joins={}",
+                crate::queue::G15_GATE_JOINS.load(Ordering::Relaxed)
+            )?;
+            writeln!(
+                f,
+                "ring_overlap={}",
+                crate::workqueue::G15_RING_OVERLAP[0].load(Ordering::Relaxed)
+            )?;
+            writeln!(
+                f,
+                "uma_epoch_inflight={}",
+                crate::buffer::G15_UMA_EPOCH_INFLIGHT.load(Ordering::Relaxed)
+            )?;
+            writeln!(
+                f,
+                "ring_overlap_max={}",
+                crate::workqueue::G15_RING_OVERLAP[1].load(Ordering::Relaxed)
+            )?;
             let r = &crate::queue::g15_relink::G15_RELINK_TOTALS;
             writeln!(
                 f,
@@ -3700,6 +3727,32 @@ impl GpuManager::ver {
                     );
                 }
             }
+            // Row 15 (`g15_q4_hold=1`): macOS keeps q4 +0x074 at the number
+            // of active clients (1-3), unchanged across each job's kick and
+            // completion and never 0 at a kick (Pi run M, 2026-12-07). Raise
+            // it once and keep it; jobs still run one at a time.
+            // Once held it stays held, also if the runtime limit drops to 1
+            // again: the per-job 0 -> 1 -> 0 rule cannot resume from 1.
+            if *crate::module_parameters::g15_q4_hold.value() != 0
+                || crate::queue::g15_inflight_limit() > 1
+                || G15_Q4_HELD.load(Ordering::Acquire)
+            {
+                if !G15_Q4_HELD.swap(true, Ordering::AcqRel) {
+                    let before = self.initdata.g15_globals.with(|raw, _inner| {
+                        raw.pending_submissions_074.fetch_add(1, Ordering::AcqRel)
+                    });
+                    mem::sync();
+                    dev_info!(
+                        self.dev.as_ref(),
+                        "G15 q4 +0x074 held at {} (macOS client semantics)\n",
+                        before + 1
+                    );
+                }
+                reservation.held.store(true, Ordering::Release);
+                reservation.armed.store(true, Ordering::Release);
+                self.g15_counters.submissions.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             let before = self.initdata.g15_globals.with(|raw, _inner| {
                 raw.pending_submissions_074.fetch_add(1, Ordering::AcqRel)
             });
@@ -3747,7 +3800,10 @@ impl GpuManager::ver {
         if reservation.armed.swap(false, Ordering::AcqRel) {
             #[ver(G == G15)]
             self.g15_counters.releases.fetch_add(1, Ordering::Relaxed);
-            self.g15_end_submission();
+            // Row 15: a job armed under the held count lowers nothing.
+            if !reservation.held.load(Ordering::Acquire) {
+                self.g15_end_submission();
+            }
         }
     }
 

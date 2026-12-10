@@ -210,6 +210,14 @@ kernel::module_platform_driver! {
             default: 0,
             description: "G15 clock experiment: q4 +0x90 performance target written when g15_perf_boost=2",
         },
+        g15_inflight: u32 {
+            default: 3,
+            description: "G15: most ordinary compute jobs of one client (VM) in flight at once, queued on the firmware ring behind the running one as macOS does; renders and other clients still run one job at a time and stop further joins while they wait. Above 1 also holds q4 +0x074 at 1 (macOS: active clients). 1 = one G15 job device-wide (before patch 0015). Runtime override: debugfs asahi/g15_inflight (1-4; 0 = this value). Default 3",
+        },
+        g15_q4_hold: u32 {
+            default: 0,
+            description: "G15: 1 holds q4 +0x074 at 1 also with g15_inflight=1, instead of 0 -> 1 -> 0 around every job",
+        },
         g15_ut_engagement: u32 {
             default: 0,
             description: "G15: q4 +0x7d0 UT engagement. Nonzero lets the firmware's clock-check limiter (HwDataA +0xbe0, limiter id 4) hold the GPU at the lowest performance state, about 4x slower compute. macOS writes 1 but runs at full speed; on Linux 0 is needed. Default 0",

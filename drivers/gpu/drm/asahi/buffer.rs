@@ -126,6 +126,11 @@ impl G15HardwareBufferBinding {
     }
 }
 
+/// Row 15: coherency epochs advanced while another command of the pool was
+/// still in flight (g15_accounting `uma_epoch_inflight`).
+pub(crate) static G15_UMA_EPOCH_INFLIGHT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Result of one HardwareBuffer-ID reference acquisition. `first_reference`
 /// matches Apple's bool out-parameter and the argument passed to
 /// AGXHardwareBufferBase::prepareBufferResources(): it is true exactly on the
@@ -2837,7 +2842,12 @@ impl G15FListResourceOwner {
     /// capture-1. Firmware copies the value into the mirror on completion.
     /// Deriving it from the mirror keeps it right even if a submission
     /// failed before running.
-    fn advance_coherency_epoch(&mut self) -> (u64, u64) {
+    ///
+    /// Row 15: `in_flight` (another command still holds a reference, so the
+    /// firmware has not copied the previous value into the mirror yet) takes
+    /// the next value after the current one, as for a render pass's two
+    /// commands; `mirror + 1` would repeat the running command's value.
+    fn advance_coherency_epoch(&mut self, in_flight: bool) -> (u64, u64) {
         // SAFETY: the page-pool state is a live firmware-shared object; the
         // field is read volatile because the firmware writes it.
         let mirror = unsafe {
@@ -2850,7 +2860,7 @@ impl G15FListResourceOwner {
         // 3D publication and 2 before the TA one (mirror still 0), so
         // advance from the current value as well.
         let current = self.fw_uncached_state.as_slice()[0].coherency_value.0;
-        let next = if self.population.shared_compute {
+        let next = if self.population.shared_compute && !in_flight {
             mirror.wrapping_add(1)
         } else {
             mirror.max(current).wrapping_add(1)
@@ -2870,7 +2880,7 @@ impl G15FListResourceOwner {
         if !self.firmware_state_initialized {
             return Err(EINVAL);
         }
-        Ok(self.advance_coherency_epoch())
+        Ok(self.advance_coherency_epoch(false))
     }
 
     /// W8f: undo a `publish_coherency_epoch` whose command never reached
@@ -2899,7 +2909,10 @@ impl G15FListResourceOwner {
     ) -> Result<G15HardwareBufferLease> {
         let lease = self.prepare_reference()?;
         if self.firmware_state_initialized && epoch == G15UmaEpochTiming::AtReference {
-            self.advance_coherency_epoch();
+            if !lease.first_reference {
+                G15_UMA_EPOCH_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+            }
+            self.advance_coherency_epoch(!lease.first_reference);
         }
         if !self.firmware_state_initialized {
             if !lease.first_reference {
