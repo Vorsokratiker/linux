@@ -262,9 +262,9 @@ pub(crate) fn g15_stage(name: fmt::Arguments<'_>) -> Result {
     g15_stage_emit(name, true)
 }
 
-/// Whether the per-render G15 diagnostics (completion, UMA, pipe and q22
-/// lines) are printed: only with `g15_render_trace`, so a normal render
-/// logs nothing.
+/// Whether the per-job G15 diagnostics (completion, UMA, pipe and q22
+/// lines, and the compute submit/completion lines) are printed: only with
+/// `g15_render_trace`, so a normal render or compute job logs nothing.
 pub(crate) fn g15_verbose() -> bool {
     *module_parameters::g15_render_trace.value() != 0
 }

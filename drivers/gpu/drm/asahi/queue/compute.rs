@@ -433,16 +433,20 @@ impl super::QueueInner::ver {
                     g15_args.as_mut_slice(),
                     bindings,
                 )?;
-                dev_info!(self.dev.as_ref(),
-                    "J613 G15 R47 user launch applied output={:#x} params={:#x} cdm_len={:#x}\n",
-                    output_addr, params_addr, user.cdm_len());
+                if crate::debug::g15_verbose() {
+                    dev_info!(self.dev.as_ref(),
+                        "J613 G15 R47 user launch applied output={:#x} params={:#x} cdm_len={:#x}\n",
+                        output_addr, params_addr, user.cdm_len());
+                }
                 ((user.cdm_len() - 4) as u64, u32::MAX, false)
             } else if g15_ordinary {
                 // I05 (K2): the firmware runs the user stream. The objects
                 // above stay allocated, as in R47, but nothing points at them.
-                dev_info!(self.dev.as_ref(),
-                    "J613 G15 I05 ordinary compute CDM={:#x} end={:#x}\n",
-                    cmdbuf.cdm_ctrl_stream_base, cmdbuf.cdm_ctrl_stream_end);
+                if crate::debug::g15_verbose() {
+                    dev_info!(self.dev.as_ref(),
+                        "J613 G15 I05 ordinary compute CDM={:#x} end={:#x}\n",
+                        cmdbuf.cdm_ctrl_stream_base, cmdbuf.cdm_ctrl_stream_end);
+                }
                 (4, u32::MAX, false)
             } else { match crate::driver::load_g15_launch_input(self.dev.as_ref().as_ref())? {
                 Some(input) => {
@@ -468,24 +472,30 @@ impl super::QueueInner::ver {
             {
                 return Err(EINVAL);
             }
-            dev_info!(self.dev.as_ref(),
-                "J613 G15 R30 first submission uses native write1337 and populated UMA pool\n");
+            if crate::debug::g15_verbose() {
+                dev_info!(self.dev.as_ref(),
+                    "J613 G15 R30 first submission uses native write1337 and populated UMA pool\n");
+            }
 
             core::sync::atomic::fence(Ordering::SeqCst);
-            dev_info!(
-                self.dev.as_ref(),
-                "J613 G15 launch allocations CDM={:#x} entry={:#x} body={:#x} profile={:#x} result={:#x} args={:#x} statics={:#x}\n",
-                g15_cdm_addr,
-                entry_addr,
-                body_addr,
-                profile_helper_addr,
-                result_addr,
-                g15_args_addr,
-                g15_statics_addr
-            );
-            dev_info!(self.dev.as_ref(),
-                "J613 G15 launch policy shader={} expected={:#x} end_offset={:#x}\n",
-                policy.2, policy.1, policy.0);
+            if crate::debug::g15_verbose() {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "J613 G15 launch allocations CDM={:#x} entry={:#x} body={:#x} profile={:#x} result={:#x} args={:#x} statics={:#x}\n",
+                    g15_cdm_addr,
+                    entry_addr,
+                    body_addr,
+                    profile_helper_addr,
+                    result_addr,
+                    g15_args_addr,
+                    g15_statics_addr
+                );
+            }
+            if crate::debug::g15_verbose() {
+                dev_info!(self.dev.as_ref(),
+                    "J613 G15 launch policy shader={} expected={:#x} end_offset={:#x}\n",
+                    policy.2, policy.1, policy.0);
+            }
             (blob, profile_helper, policy.0, policy.1, policy.2)
         };
         #[ver(G == G15)]
@@ -1107,11 +1117,13 @@ impl super::QueueInner::ver {
             } else {
                 file::claim_g15_stock_empty_compute()?
             };
-            dev_info!(
-                self.dev.as_ref(),
-                "T8122 G15 normal-UAPI stock-empty Compute accepted; bounded R22 slot {} claimed\n",
-                probe_ordinal
-            );
+            if crate::debug::g15_verbose() {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "T8122 G15 normal-UAPI stock-empty Compute accepted; bounded R22 slot {} claimed\n",
+                    probe_ordinal
+                );
+            }
 
             let gpu = match (*self.dev)
                 .gpu
