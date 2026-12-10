@@ -33,7 +33,11 @@ use crate::{
 };
 use core::any::Any;
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Row 15: [publications onto a ring with unfinished commands, most
+/// unfinished commands seen at such a publication]; g15_accounting.
+pub(crate) static G15_RING_OVERLAP: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 use kernel::{
     dma_fence,
     error::code::*,
@@ -848,11 +852,22 @@ impl<'a> G15SelectedJobSubmission::ver<'a> {
                 }
             };
             // R47: serialized repeats; all earlier work must be retired.
-            if (!first_submission && state.doneptr != state.wptr)
+            // Row 15 (`g15_inflight` > 1): a new command may join a ring that
+            // still holds unfinished ones (room is still checked).
+            if (!first_submission
+                && state.doneptr != state.wptr
+                && crate::queue::g15_inflight_limit() <= 1)
                 || !Job::ver::g15_ring_has_room(&state, self.command_count)
             {
                 self.transport.fail_submission(first_submission);
                 return Err(EBUSY);
+            }
+            // Row 15: a publication onto a ring that still holds unfinished
+            // commands (firmware-side overlap), and the most seen at once.
+            if !first_submission && state.doneptr != state.wptr {
+                G15_RING_OVERLAP[0].fetch_add(1, Ordering::Relaxed);
+                let n = ((state.wptr + state.ring_size - state.doneptr) % state.ring_size) as u64;
+                G15_RING_OVERLAP[1].fetch_max(n, Ordering::Relaxed);
             }
 
             let mut wptr = state.wptr;

@@ -154,7 +154,32 @@ pub(crate) struct G15JobGate {
     owner: AtomicU64,
     /// mmu::Vm id of the last job that released the slot.
     last_owner: AtomicU64,
+    /// Row 15 (`g15_inflight` > 1): further jobs of the slot owner's VM that
+    /// hold the slot together with it. Changed only under `busy`.
+    extra: AtomicU32,
+    /// Row 15: the slot holder may be joined (ordinary compute). Changed
+    /// only under `busy`.
+    joinable: AtomicBool,
+    /// Row 15: waiters that cannot join (renders, other VMs). While any
+    /// waits, nothing joins, so the slot drains and they get it.
+    blocked: AtomicU32,
 }
+
+/// Row 15: runtime override of `g15_inflight` (debugfs `asahi/g15_inflight`;
+/// 0 = the module parameter).
+pub(crate) static G15_INFLIGHT_RT: AtomicU32 = AtomicU32::new(0);
+
+/// Row 15: most G15 jobs of one VM in flight at once (1 = one job device-wide).
+pub(crate) fn g15_inflight_limit() -> u32 {
+    match G15_INFLIGHT_RT.load(Ordering::Relaxed) {
+        0 => *module_parameters::g15_inflight.value(),
+        n => n,
+    }
+}
+
+/// Row 15: jobs that joined the device slot while another job of their VM
+/// held it (`g15_inflight` > 1); g15_accounting.
+pub(crate) static G15_GATE_JOINS: AtomicU64 = AtomicU64::new(0);
 
 impl G15JobGate {
     pub(crate) fn new() -> Result<Arc<Self>> {
@@ -165,6 +190,9 @@ impl G15JobGate {
                 waiters: AtomicU32::new(0),
                 owner: AtomicU64::new(0),
                 last_owner: AtomicU64::new(0),
+                extra: AtomicU32::new(0),
+                joinable: AtomicBool::new(false),
+                blocked: AtomicU32::new(0),
             }),
             GFP_KERNEL,
         )
@@ -324,26 +352,63 @@ impl G15JobSlot {
     /// that job completes, fails, or is dropped. A signal returns
     /// ERESTARTSYS, which unwinds the submit like any other error.
     #[inline(never)]
-    fn acquire(dev: &AsahiDevice, owner_vm: u64) -> Result<Self> {
+    fn acquire(dev: &AsahiDevice, owner_vm: u64, may_join: bool) -> Result<Self> {
         let gate = dev.g15_job_gate.clone();
         {
             let mut busy = gate.busy.lock();
-            if *busy {
-                gate.waiters.fetch_add(1, Ordering::Relaxed);
-                let mut interrupted = false;
-                while *busy {
-                    if gate.idle.wait_interruptible(&mut busy) {
-                        interrupted = true;
-                        break;
+            // Row 15: a `may_join` job of the VM that holds the slot may join
+            // it while every holder is `may_join` too, up to
+            // `g15_inflight_limit()` jobs in flight; any other job waits.
+            // Rechecked on every wakeup (a finishing joined job notifies).
+            let can_join = |gate: &G15JobGate| {
+                let limit = g15_inflight_limit();
+                may_join
+                    && limit > 1
+                    && owner_vm != 0
+                    && gate.joinable.load(Ordering::Relaxed)
+                    && gate.blocked.load(Ordering::Relaxed) == 0
+                    && gate.owner.load(Ordering::Acquire) == owner_vm
+                    && gate.extra.load(Ordering::Relaxed) + 1 < limit
+            };
+            let mut waited = false;
+            let mut joined = false;
+            // Counted as blocking while waiting unless it could join this
+            // holder; joiners waiting only for room do not block.
+            let blocks = !may_join
+                || (*busy && gate.owner.load(Ordering::Acquire) != owner_vm);
+            while *busy {
+                if can_join(&gate) {
+                    gate.extra.fetch_add(1, Ordering::Relaxed);
+                    G15_GATE_JOINS.fetch_add(1, Ordering::Relaxed);
+                    joined = true;
+                    break;
+                }
+                if !waited {
+                    waited = true;
+                    gate.waiters.fetch_add(1, Ordering::Relaxed);
+                    if blocks {
+                        gate.blocked.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                gate.waiters.fetch_sub(1, Ordering::Relaxed);
-                if interrupted {
+                if gate.idle.wait_interruptible(&mut busy) {
+                    gate.waiters.fetch_sub(1, Ordering::Relaxed);
+                    if blocks {
+                        gate.blocked.fetch_sub(1, Ordering::Relaxed);
+                    }
                     return Err(ERESTARTSYS);
                 }
             }
-            *busy = true;
-            gate.owner.store(owner_vm, Ordering::Release);
+            if waited {
+                gate.waiters.fetch_sub(1, Ordering::Relaxed);
+                if blocks {
+                    gate.blocked.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            if !joined {
+                *busy = true;
+                gate.owner.store(owner_vm, Ordering::Release);
+                gate.joinable.store(may_join, Ordering::Relaxed);
+            }
         }
         let slot = Self(gate);
         // A firmware crash fails every job, which frees the slot for the
@@ -359,6 +424,14 @@ impl Drop for G15JobSlot {
     fn drop(&mut self) {
         {
             let mut busy = self.0.busy.lock();
+            // Row 15: one of several jobs of the owner VM finished; the slot
+            // stays with that VM until the last one is done.
+            if self.0.extra.load(Ordering::Relaxed) > 0 {
+                self.0.extra.fetch_sub(1, Ordering::Relaxed);
+                core::mem::drop(busy);
+                self.0.idle.notify_all();
+                return;
+            }
             let o = self.0.owner.swap(0, Ordering::AcqRel);
             if o != 0 {
                 self.0.last_owner.store(o, Ordering::Release);
@@ -1921,7 +1994,13 @@ impl QueueInner::ver {
             // R47: a user launch brings its own program and
             // parameters and writes the per-queue output buffer.
             // K7: waits here while any other G15 job is in flight.
-            job.g15_job_slot = Some(G15JobSlot::acquire(&self.dev, self.g15_vm_id)?);
+            // Row 15: only ordinary compute may share the slot with other
+            // ordinary compute of its VM (`g15_inflight_limit()` > 1).
+            job.g15_job_slot = Some(G15JobSlot::acquire(
+                &self.dev,
+                self.g15_vm_id,
+                g15_is_ordinary(compute),
+            )?);
             // I05: an ordinary compute writes user BOs only. It arms no
             // status and has no UOUT, and READBACK on this queue answers
             // ENODATA until the next user launch or render.
@@ -2264,9 +2343,11 @@ impl QueueJob::ver {
                 let shader_required = payload.shader_result_required();
                 let expected_result = payload.expected_shader_result();
                 // R47: any number of serialized jobs may precede this one.
+                // Row 15: with more than one job in flight a later job may
+                // already sit on the ring; this job's stamp has signalled.
                 let transport_complete = matches!(
                     selected_state,
-                    Ok(state) if state.doneptr == state.wptr
+                    Ok(state) if state.doneptr == state.wptr || g15_inflight_limit() > 1
                 );
                 // The result starts at 0xffffffff. Only the real shader mode
                 // requires the published body to replace it with its exact value.

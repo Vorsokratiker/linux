@@ -1742,7 +1742,7 @@ impl super::Queue::ver {
             // The previous render of this VM holds the same fixed VAs until
             // it completes. Wait until no G15 job is in flight (a job frees
             // its resources before it releases the slot), then reclaim them.
-            core::mem::drop(G15JobSlot::acquire(dev, self.inner.g15_vm_id)?);
+            core::mem::drop(G15JobSlot::acquire(dev, self.inner.g15_vm_id, false)?);
             g15_wait_retire_age();
             let windows_owner = self.inner.g15_render_windows.as_ref().ok_or(EINVAL)?.clone();
             let mut windows = windows_owner.lock();
@@ -1972,7 +1972,7 @@ impl super::QueueInner::ver {
             // K7: waits while any other G15 job is in flight. A job's
             // completion clears this queue's `busy` before it frees the slot,
             // so the check after the wait fails only on a lost guard.
-            job.g15_job_slot = Some(G15JobSlot::acquire(&self.dev, self.g15_vm_id)?);
+            job.g15_job_slot = Some(G15JobSlot::acquire(&self.dev, self.g15_vm_id, false)?);
             g15_wait_retire_age();
             let t_slot = g15_now_ns();
             if self.g15_user_status.busy.load(Ordering::Acquire) {
