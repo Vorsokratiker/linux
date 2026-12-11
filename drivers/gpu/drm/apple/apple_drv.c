@@ -264,6 +264,15 @@ static const struct drm_crtc_helper_funcs apple_crtc_helper_funcs = {
 	.mode_fixup		= dcp_crtc_mode_fixup,
 };
 
+/*
+ * Hide the 10-bit (2101010) plane formats, as for the 12.x firmware. The
+ * experimental G15 (M3) Mesa cannot render into 10-bit buffers, and KWin picks
+ * them first; there is no "max bpc" property to stop it.
+ */
+static bool no_10bit_formats;
+module_param(no_10bit_formats, bool, 0444);
+MODULE_PARM_DESC(no_10bit_formats, "Offer only 8-bit RGB plane formats (default: false)");
+
 static int apple_probe_per_dcp(struct device *dev,
 			       struct drm_device *drm,
 			       struct platform_device *dcp,
@@ -277,7 +286,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	int ret;
 	u32 surf;
 	int zpos = 0;
-	bool supports_l10r = !dcp_fw_compat_is_12_x(dcp);
+	bool supports_l10r = !dcp_fw_compat_is_12_x(dcp) && !no_10bit_formats;
 	enum drm_plane_type plane_type;
 
 	for_each_set_bit(surf, iomfb_surfaces, DCP_MAX_PLANES) {
