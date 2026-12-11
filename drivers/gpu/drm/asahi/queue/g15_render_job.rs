@@ -263,6 +263,337 @@ pub(crate) struct G15VmRenderWindows {
         Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
         Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
     ),
+    /// The device, set on first use: on drop the windows go to its
+    /// dead-windows list instead of being released (see `Drop`).
+    dev: Option<AsahiDevRef>,
+}
+
+/// What a dropped `G15VmRenderWindows` leaves to release: its persistent
+/// fixed sections, its window heaps and its render UMA heap. Released by
+/// [`g15_reap_dead_windows`] in a later submit, with the job slot held.
+pub(crate) struct G15DeadWindows {
+    died: kernel::time::Instant<kernel::time::Monotonic>,
+    persistent_fixed: Option<Arc<G15PersistentFixed>>,
+    windows: KVec<G15RenderVaWindow>,
+    render_uma: Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+}
+
+/// Device-wide list of dropped VMs' render windows awaiting release.
+pub(crate) type G15DeadWindowsList = Arc<Mutex<KVec<G15DeadWindows>>>;
+
+pub(crate) fn new_dead_windows_list() -> Result<G15DeadWindowsList> {
+    Arc::pin_init(new_mutex!(KVec::new(), "g15_dead_windows"), GFP_KERNEL)
+}
+
+/// Debugfs `g15_accounting`: dead render windows waiting, released, leaked.
+static G15_DEAD_WINDOWS_PENDING: AtomicU64 = AtomicU64::new(0);
+static G15_DEAD_WINDOWS_REAPED: AtomicU64 = AtomicU64::new(0);
+static G15_DEAD_WINDOWS_LEAKED: AtomicU64 = AtomicU64::new(0);
+
+/// (pending, reaped, leaked) dead render windows.
+pub(crate) fn g15_dead_windows_counts() -> (u64, u64, u64) {
+    (
+        G15_DEAD_WINDOWS_PENDING.load(Ordering::Relaxed),
+        G15_DEAD_WINDOWS_REAPED.load(Ordering::Relaxed),
+        G15_DEAD_WINDOWS_LEAKED.load(Ordering::Relaxed),
+    )
+}
+
+impl Drop for G15VmRenderWindows {
+    fn drop(&mut self) {
+        // The window heaps are keep-garbage heaps: their freed nodes wait in
+        // the heap's inner allocator and hold it, so a heap dropped with
+        // garbage pending would keep its backing (about 4.5 MB per client)
+        // forever. Releasing it here instead fail-stopped the GPU: the
+        // windows are firmware-visible and this drop runs at any time, also
+        // while another client's job is on the GPU. So hand everything to
+        // the device's dead-windows list; the next submit releases it with
+        // the job slot held, as it collects a live VM's garbage.
+        let dead = G15DeadWindows {
+            died: kernel::time::Instant::<kernel::time::Monotonic>::now(),
+            persistent_fixed: self.persistent_fixed.take(),
+            windows: core::mem::take(&mut self.windows),
+            render_uma: self.render_uma.take(),
+        };
+        if dead.persistent_fixed.is_none() && dead.windows.is_empty() && dead.render_uma.is_none() {
+            return;
+        }
+        let Some(dev) = self.dev.as_ref() else {
+            G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+            core::mem::forget(dead);
+            return;
+        };
+        let mut list = dev.g15_dead_windows.lock();
+        // `push` would drop the entry on allocation failure, releasing it
+        // here after all; reserve first, and on failure keep the old
+        // behaviour (leak), never release outside the job slot.
+        if list.reserve(1, GFP_KERNEL).is_err() {
+            G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+            core::mem::forget(dead);
+            return;
+        }
+        if let Err(err) = list.push_within_capacity(dead) {
+            G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+            core::mem::forget(err.0);
+            return;
+        }
+        G15_DEAD_WINDOWS_PENDING.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Counters for `g15_teardown_release`: freed at teardown, and left to the
+/// reap (another holder, or live allocations).
+static G15_TD_RELEASED: AtomicU64 = AtomicU64::new(0);
+static G15_TD_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// macOS order (trace 8d): a client's render memory is unmapped after its
+/// firmware release and before its context goes, then freed. Called from the
+/// queue teardown with the job slot held, right after the release: if this
+/// queue holds the last reference to the VM's windows, free them now while
+/// the VM (still referenced by the heaps' mappings) keeps its context.
+/// Otherwise, or with allocations still live, leave them to the normal path
+/// (windows `Drop` -> dead-windows list -> reap).
+pub(crate) fn g15_teardown_release_windows(
+    w: Arc<Mutex<G15VmRenderWindows>>,
+    vm: &crate::mmu::Vm,
+    mode: u32,
+) {
+    let Some(unique) = Arc::into_unique_or_drop(w) else {
+        let n = G15_TD_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+        pr_info!("G15 teardown release: windows still shared, left to the reap (deferred {})\n", n);
+        return;
+    };
+    if mode == 2 {
+        // Unmap only: zero the PTEs of every window and the render UMA heap,
+        // then leak the heaps (backing pages and their mapping objects stay
+        // allocated, never reused, never unmapped again).
+        let mut guard = unique.lock();
+        let wins = &mut *guard;
+        let parts = *crate::module_parameters::g15_teardown_unmap_parts.value();
+        let mut ranges: KVec<Range<u64>> = KVec::new();
+        for w in wins.windows.iter() {
+            if parts & 1 != 0 {
+                let _ = ranges.push(w.va_range(), GFP_KERNEL);
+            }
+        }
+        if parts & 2 != 0 && wins.render_uma.is_some() {
+            let _ = ranges.push(crate::mmu::G15_GART_RANGE5_RENDER_UMA, GFP_KERNEL);
+        }
+        let mut zeroed = 0usize;
+        for r in ranges.iter() {
+            match vm.g15_zero_ptes(r.clone()) {
+                Ok(n) => zeroed += n,
+                Err(e) => pr_err!("G15 teardown unmap-only: {:#x?} failed: {:?}\n", r, e),
+            }
+        }
+        core::mem::forget(wins.persistent_fixed.take());
+        core::mem::forget(core::mem::take(&mut wins.windows));
+        core::mem::forget(wins.render_uma.take());
+        drop(guard);
+        let n = G15_TD_RELEASED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 5 || n % 50 == 0 {
+            pr_info!("G15 teardown unmap-only: zeroed {} PTEs in {} ranges, pages kept ({} so far)\n", zeroed, ranges.len(), n);
+        }
+        return;
+    }
+    {
+        let mut guard = unique.lock();
+        let wins = &mut *guard;
+        drop(wins.persistent_fixed.take());
+        for w in wins.windows.iter() {
+            w.collect_garbage();
+        }
+        if let Some(heap) = wins.render_uma.as_ref() {
+            super::g15_resources::g15_collect_garbage(heap);
+        }
+        let live = wins.windows.iter().map(|w| w.allocated_bytes()).sum::<usize>()
+            + wins.render_uma.as_ref().map_or(0, |h| h.lock().allocated_bytes());
+        if live > 0 {
+            let n = G15_TD_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+            pr_info!("G15 teardown release: {} bytes still allocated, left to the reap (deferred {})\n", live, n);
+            return; // dropping `unique` hands the rest to the dead-windows list
+        }
+        let keep_tvb = *crate::module_parameters::g15_teardown_keep_tvb.value();
+        if keep_tvb == 2 && wins.dev.is_some() {
+            // Trace 8f: macOS unmaps a dead client's PB blocks only 1-3 s
+            // after its exit ContextOp. Hand the windows below range 5 to
+            // the dead-windows list (died = now); the reap frees them once
+            // g15_reap_min_age_ms has passed, with the job slot held.
+            let all = core::mem::take(&mut wins.windows);
+            let mut deferred: KVec<G15RenderVaWindow> = KVec::new();
+            let mut others: KVec<G15RenderVaWindow> = KVec::new();
+            if deferred.reserve(all.len(), GFP_KERNEL).is_err()
+                || others.reserve(all.len(), GFP_KERNEL).is_err()
+            {
+                // Cannot sort them: keep everything mapped (leak), as keep_tvb=1.
+                core::mem::forget(all);
+            } else {
+                let mut bytes = 0u64;
+                for w in all.into_iter() {
+                    let r = w.va_range();
+                    if r.start < 0x100_0000_0000 {
+                        bytes += r.end - r.start;
+                        if let Err(e) = deferred.push_within_capacity(w) {
+                            core::mem::forget(e.0);
+                        }
+                    } else if let Err(e) = others.push_within_capacity(w) {
+                        core::mem::forget(e.0);
+                    }
+                }
+                drop(others);
+                let n_def = deferred.len();
+                let dead = G15DeadWindows {
+                    died: kernel::time::Instant::<kernel::time::Monotonic>::now(),
+                    persistent_fixed: None,
+                    windows: deferred,
+                    render_uma: None,
+                };
+                if let Some(dev) = wins.dev.as_ref() {
+                    let mut list = dev.g15_dead_windows.lock();
+                    if list.reserve(1, GFP_KERNEL).is_err() {
+                        G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+                        core::mem::forget(dead);
+                    } else if let Err(err) = list.push_within_capacity(dead) {
+                        G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+                        core::mem::forget(err.0);
+                    } else {
+                        G15_DEAD_WINDOWS_PENDING.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if G15_TD_RELEASED.load(Ordering::Relaxed) < 3 {
+                    pr_info!(
+                        "G15 teardown defer-TVB: {} window(s), {:#x} bytes of VA to the reap\n",
+                        n_def,
+                        bytes
+                    );
+                }
+            }
+        } else if keep_tvb != 0 {
+            // Fault forensics: the TE writes into the dead client's TVB
+            // (eGartRange-1 window, 0x10_xxxx_xxxx) after teardown. Leak the
+            // windows below range 5 (left mapped, never freed), free the rest.
+            let mut kept = 0usize;
+            let mut kept_bytes = 0u64;
+            for w in core::mem::take(&mut wins.windows).into_iter() {
+                let r = w.va_range();
+                if r.start < 0x100_0000_0000 {
+                    kept += 1;
+                    kept_bytes += r.end - r.start;
+                    core::mem::forget(w);
+                } else {
+                    drop(w);
+                }
+            }
+            let n = G15_TD_RELEASED.load(Ordering::Relaxed);
+            if n < 3 {
+                pr_info!("G15 teardown keep-TVB: kept {} window(s), {:#x} bytes of VA\n", kept, kept_bytes);
+            }
+        } else {
+            drop(core::mem::take(&mut wins.windows));
+        }
+        drop(wins.render_uma.take());
+    }
+    let n = G15_TD_RELEASED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 5 || n % 50 == 0 {
+        pr_info!("G15 teardown release: freed render windows at teardown ({} so far)\n", n);
+    }
+}
+
+/// Release the render windows of dropped VMs. Call with the device's job
+/// slot held (no G15 job in flight), like `G15VmRenderWindows::collect_garbage`.
+/// Order: drop the persistent fixed sections (their allocations go to the
+/// window heaps' garbage), collect every heap's garbage, then drop the heaps,
+/// which unmaps and frees their backing. An entry whose heaps still have live
+/// allocations (held by a retired job or another holder of the fixed
+/// sections) stays on the list for a later submit: dropping its heaps now
+/// would let those allocations, freed later, recreate the garbage cycle.
+pub(crate) fn g15_reap_dead_windows(dev: &AsahiDevice) {
+    let mut dead = core::mem::take(&mut *dev.g15_dead_windows.lock());
+    if dead.is_empty() {
+        return;
+    }
+    let mut keep: KVec<G15DeadWindows> = KVec::new();
+    if keep.reserve(dead.len(), GFP_KERNEL).is_err() {
+        // Cannot hold back busy entries: put everything back, try next time
+        // (or leak them if even that fails; never release them unchecked).
+        let mut list = dev.g15_dead_windows.lock();
+        if list.reserve(dead.len(), GFP_KERNEL).is_err() {
+            let n = dead.len() as u64;
+            G15_DEAD_WINDOWS_PENDING.fetch_sub(n, Ordering::Relaxed);
+            G15_DEAD_WINDOWS_LEAKED.fetch_add(n, Ordering::Relaxed);
+            core::mem::forget(dead);
+            return;
+        }
+        for d in dead.drain_all() {
+            if let Err(err) = list.push_within_capacity(d) {
+                G15_DEAD_WINDOWS_PENDING.fetch_sub(1, Ordering::Relaxed);
+                G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+                core::mem::forget(err.0);
+            }
+        }
+        return;
+    }
+    let mut reaped = 0u64;
+    let parts = *crate::module_parameters::g15_reap_parts.value();
+    let min_age = kernel::time::Delta::from_millis(
+        (*crate::module_parameters::g15_reap_min_age_ms.value()).into(),
+    );
+    for mut d in dead.drain_all() {
+        if d.died.elapsed() < min_age {
+            if let Err(err) = keep.push_within_capacity(d) {
+                G15_DEAD_WINDOWS_PENDING.fetch_sub(1, Ordering::Relaxed);
+                G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+                core::mem::forget(err.0);
+            }
+            continue;
+        }
+        // Experiment: leak the parts not selected (as without the reap).
+        if parts & 1 == 0 {
+            core::mem::forget(d.persistent_fixed.take());
+            core::mem::forget(core::mem::take(&mut d.windows));
+        }
+        if parts & 2 == 0 {
+            core::mem::forget(d.render_uma.take());
+        }
+        drop(d.persistent_fixed.take());
+        for w in d.windows.iter() {
+            w.collect_garbage();
+        }
+        if let Some(heap) = d.render_uma.as_ref() {
+            g15_collect_garbage(heap);
+        }
+        let live = d.windows.iter().map(|w| w.allocated_bytes()).sum::<usize>()
+            + d.render_uma.as_ref().map_or(0, |h| h.lock().allocated_bytes());
+        if live > 0 {
+            if let Err(err) = keep.push_within_capacity(d) {
+                G15_DEAD_WINDOWS_PENDING.fetch_sub(1, Ordering::Relaxed);
+                G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+                core::mem::forget(err.0);
+            }
+            continue;
+        }
+        drop(d);
+        reaped += 1;
+    }
+    if !keep.is_empty() {
+        let mut list = dev.g15_dead_windows.lock();
+        if list.reserve(keep.len(), GFP_KERNEL).is_err() {
+            let n = keep.len() as u64;
+            G15_DEAD_WINDOWS_PENDING.fetch_sub(n, Ordering::Relaxed);
+            G15_DEAD_WINDOWS_LEAKED.fetch_add(n, Ordering::Relaxed);
+            core::mem::forget(keep);
+        } else {
+            for d in keep.drain_all() {
+                if let Err(err) = list.push_within_capacity(d) {
+                    G15_DEAD_WINDOWS_PENDING.fetch_sub(1, Ordering::Relaxed);
+                    G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+                    core::mem::forget(err.0);
+                }
+            }
+        }
+    }
+    G15_DEAD_WINDOWS_PENDING.fetch_sub(reaped, Ordering::Relaxed);
+    G15_DEAD_WINDOWS_REAPED.fetch_add(reaped, Ordering::Relaxed);
 }
 
 impl G15VmRenderWindows {
@@ -276,6 +607,7 @@ impl G15VmRenderWindows {
             compute_pool: None,
             compute_lists: None,
             compute: (None, None),
+            dev: None,
         }
     }
 
@@ -358,6 +690,9 @@ impl G15VmRenderWindows {
         dev: &AsahiDevice,
         vm: &mmu::Vm,
     ) -> Result<Arc<Mutex<crate::alloc::DefaultAllocator>>> {
+        if self.dev.is_none() {
+            self.dev = Some(dev.into());
+        }
         if let Some(heap) = self.render_uma.as_ref() {
             return Ok(heap.clone());
         }
@@ -380,6 +715,9 @@ impl G15VmRenderWindows {
     }
 
     fn ensure(&mut self, dev: &AsahiDevice, vm: &mmu::Vm, want: &[G15VaWindowProfile]) -> Result {
+        if self.dev.is_none() {
+            self.dev = Some(dev.into());
+        }
         for w in want {
             let same = |p: &G15VaWindowProfile| {
                 p.start == w.start && p.end == w.end && p.class == w.class
@@ -432,6 +770,11 @@ impl G15QueueRenderState {
     /// ever wrote it.
     pub(super) fn published_pb_slot(&self) -> Option<u8> {
         self.pb_published.then(|| self.res.pb().slot())
+    }
+
+    /// The TVB page list `(GPU VA, bytes)` the PB Info names, if any.
+    pub(super) fn tvb_page_list(&self) -> Option<(u64, usize)> {
+        self.res.tvb().page_list()
     }
 }
 
@@ -1023,6 +1366,9 @@ impl G15RenderPairFinal::ver {
                     err
                 );
             }
+        }
+        if *module_parameters::g15_pb_bind.value() & 1 != 0 {
+            self.snapshot_buffer.g15_set_last_id(-1);
         }
         if let Some(busy) = self.user_busy.take() {
             busy.complete(gpu_start, gpu_end, if verified { 0 } else { EIO.to_errno() });
@@ -1640,6 +1986,8 @@ impl super::QueueInner::ver {
             let mut windows = windows_owner.lock();
             windows.ensure(dev, vm, kp.windows())?;
             windows.collect_garbage();
+            // Exited clients' windows, released while this job slot is held.
+            g15_reap_dead_windows(dev);
             g15_stage(format_args!("submit: VA windows ensured, garbage collected"))?;
             let heaps = G15RenderHeaps {
                 dev,
@@ -1877,6 +2225,7 @@ impl super::QueueInner::ver {
                 &queue_res,
                 &ta_channel,
                 &frag_channel,
+                &self.buffer,
             )?;
             let t_pub = g15_now_ns();
             let c_pub = g15_cntvct();
@@ -2461,10 +2810,11 @@ impl super::QueueInner::ver {
         queue_res: &G15RenderQueueResources,
         ta_channel: &Arc<Mutex<Option<super::g15_channel::G15RenderChannel::ver>>>,
         frag_channel: &Arc<Mutex<Option<super::g15_channel::G15RenderChannel::ver>>>,
+        buffer: &crate::buffer::Buffer::ver,
     ) -> Result {
         #[ver(G != G15)]
         {
-            let _ = (state, gpu, queue_res, ta_channel, frag_channel);
+            let _ = (state, gpu, queue_res, ta_channel, frag_channel, buffer);
             return Err(ENODEV);
         }
 
@@ -2488,9 +2838,16 @@ impl super::QueueInner::ver {
                 (&*channel.lock()).as_ref().ok_or(EIO)?.publish_uma_descriptor(gpu)?;
             }
             let state = state.as_mut().ok_or(EIO)?;
+            let bind = *module_parameters::g15_pb_bind.value();
+            if bind & 1 != 0 {
+                // macOS: BufferInfo +0x8 = the PB slot, then the PB record.
+                buffer.g15_set_last_id(state.res.pb().slot().into());
+            }
             if !state.pb_published {
                 gpu.g15_set_pb_descriptor(state.res.pb().slot(), state.res.pb().descriptor())?;
                 state.pb_published = true;
+            } else if bind & 2 != 0 {
+                gpu.g15_rewrite_pb_descriptor_head(state.res.pb().slot(), state.res.pb().descriptor())?;
             }
             Ok(())
         }

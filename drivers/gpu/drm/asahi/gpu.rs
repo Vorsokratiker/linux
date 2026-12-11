@@ -505,6 +505,8 @@ pub(crate) trait GpuManager: Send + Sync {
     /// G15: fail-stop as on a firmware crash (`why` is logged): fail every
     /// pending job and refuse new work, freeing nothing firmware-visible.
     fn g15_fail_stop(&self, why: &str);
+    /// G15: read-only state dump at a fail-stop.
+    fn g15_fail_stop_forensics(&self);
     /// Map a BO as a timestamp buffer
     fn map_timestamp_buffer(
         &self,
@@ -3651,6 +3653,53 @@ impl GpuManager::ver {
             if reservation.armed.load(Ordering::Acquire) {
                 return Err(EINVAL);
             }
+            // Clock experiment (`g15_perf_boost`): the macOS performance
+            // controller updates q4 +0x90..+0xa4 after init; Linux leaves
+            // them zero and the firmware stays at its base perf state.
+            {
+                static PERF_DONE: AtomicBool = AtomicBool::new(false);
+                let mode = *crate::module_parameters::g15_perf_boost.value();
+                if mode != 0 && !PERF_DONE.swap(true, Ordering::AcqRel) {
+                    let (min_util, ce_step) = {
+                        let pwr = &self.dyncfg.pwr;
+                        (pwr.perf_boost_min_util, pwr.perf_boost_ce_step)
+                    };
+                    let target = *crate::module_parameters::g15_perf_target.value();
+                    self.initdata.g15_globals.with(|raw, _inner| {
+                        // SAFETY: CPU-mapped firmware-shared q4 words; the
+                        // firmware only reads them.
+                        unsafe {
+                            if mode == 2 {
+                                core::ptr::write_volatile(
+                                    core::ptr::addr_of!(raw.performance_target_090) as *mut U32,
+                                    U32(target),
+                                );
+                            }
+                            core::ptr::write_volatile(
+                                core::ptr::addr_of!(raw.performance_boost_min_util_098) as *mut U32,
+                                U32(min_util),
+                            );
+                            core::ptr::write_volatile(
+                                core::ptr::addr_of!(raw.performance_boost_ce_step_09c) as *mut U32,
+                                U32(ce_step),
+                            );
+                            core::ptr::write_volatile(
+                                core::ptr::addr_of!(raw.performance_boost_min_util_valid_0a4) as *mut u8,
+                                1,
+                            );
+                        }
+                    });
+                    mem::sync();
+                    let shown_target = if mode == 2 { target } else { 0 };
+                    dev_info!(
+                        self.dev.as_ref(),
+                        "G15 perf boost words written: min_util={} ce_step={} valid=1 target={}\n",
+                        min_util,
+                        ce_step,
+                        shown_target
+                    );
+                }
+            }
             let before = self.initdata.g15_globals.with(|raw, _inner| {
                 raw.pending_submissions_074.fetch_add(1, Ordering::AcqRel)
             });
@@ -3831,6 +3880,7 @@ impl GpuManager::ver {
                     // Fail-stop so no later host doorbell can accidentally
                     // consume it after backing storage is retired.
                     self.crashed.store(true, Ordering::Release);
+                    dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:3880 (submit path)\n");
                     return Err(e);
                 }
             }
@@ -3847,6 +3897,7 @@ impl GpuManager::ver {
             );
             if let Err(e) = wait_result {
                 self.crashed.store(true, Ordering::Release);
+                dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:3896 (submit path)\n");
                 return Err(e);
             }
             Ok(())
@@ -3980,6 +4031,7 @@ impl GpuManager::ver {
                 || !self.g15_firmware_command_gate_enabled()
             {
                 self.crashed.store(true, Ordering::Release);
+                dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4029 (submit path)\n");
                 core::mem::drop(completion);
                 return Err(ENODEV);
             }
@@ -3994,6 +4046,7 @@ impl GpuManager::ver {
             };
             if let Err(err) = send_result {
                 self.crashed.store(true, Ordering::Release);
+                dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4043 (submit path)\n");
                 core::mem::drop(completion);
                 return Err(err);
             }
@@ -4014,6 +4067,7 @@ impl GpuManager::ver {
             );
             if let Err(err) = wait_result {
                 self.crashed.store(true, Ordering::Release);
+                dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4063 (submit path)\n");
                 core::mem::drop(completion);
                 return Err(err);
             }
@@ -4024,6 +4078,7 @@ impl GpuManager::ver {
                 // completion ticket marks the scheduler state Uncertain on Drop;
                 // fail-stop to prevent a second submission into ambiguous state.
                 self.crashed.store(true, Ordering::Release);
+                dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4073 (submit path)\n");
                 return Err(err);
             }
             dev_info!(
@@ -4095,6 +4150,7 @@ impl GpuManager::ver {
             let fail_stop = |published: bool, err: Error| -> Error {
                 if published || err == ENOTRECOVERABLE {
                     self.crashed.store(true, Ordering::Release);
+                    dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4144 (submit path)\n");
                 }
                 err
             };
@@ -4261,6 +4317,38 @@ impl GpuManager::ver {
                     .g15_pb_desc_table
                     .write_volatile_at(slot.into(), descriptor)?
             };
+            mem::sync();
+            Ok(())
+        }
+    }
+
+    /// `g15_pb_bind` bit2: rewrite the first qword of PB descriptor record
+    /// `slot` (macOS rewrites it before every job; the firmware updates the
+    /// second qword). Same ownership rule as `g15_set_pb_descriptor`.
+    pub(crate) fn g15_rewrite_pb_descriptor_head(
+        &self,
+        slot: u8,
+        descriptor: fw::initdata::raw::G15PBDescriptor,
+    ) -> Result {
+        #[ver(G != G15)]
+        {
+            let _ = (slot, descriptor);
+            return Err(EINVAL);
+        }
+        #[ver(G == G15)]
+        {
+            let base = self.initdata.runtime_pointers.g15_pb_desc_table.as_slice().as_ptr() as *mut u32;
+            let idx = usize::from(slot);
+            if idx >= self.initdata.runtime_pointers.g15_pb_desc_table.len() {
+                return Err(EINVAL);
+            }
+            let w = descriptor.words;
+            // SAFETY: inside the table; the slot lease makes the caller the
+            // only writer of this record.
+            unsafe {
+                let p = base.add(idx * 4) as *mut u64;
+                core::ptr::write_volatile(p, u64::from(w[0].0) | (u64::from(w[1].0) << 32));
+            }
             mem::sync();
             Ok(())
         }
@@ -5033,11 +5121,52 @@ impl GpuManager for GpuManager::ver {
         self.crashed.load(Ordering::Relaxed)
     }
 
+    /// Read-only state at a fail-stop: UAT handoff / GPTBAT, GFX power, the
+    /// GPU MMU fault registers (only with GFX on), the GFX ASC CPU_CONTROL.
+    fn g15_fail_stop_forensics(&self) {
+        self.uat.g15_forensics();
+        let rd = |pa: u64| -> Option<u32> {
+            // SAFETY: maps one MMIO page for one read; unmapped below.
+            let p = unsafe { kernel::bindings::ioremap_np(pa & !0xfff, 0x1000) } as *mut u8;
+            if p.is_null() {
+                return None;
+            }
+            // SAFETY: offset inside the mapped page.
+            let v = unsafe { kernel::bindings::readl(p.add((pa & 0xfff) as usize) as *const _) };
+            // SAFETY: `p` came from ioremap above.
+            unsafe { kernel::bindings::iounmap(p as *mut _) };
+            Some(v)
+        };
+        let pm = rd(0x2_d070_01e0);
+        let gfx_on = pm.is_some_and(|v| (v >> 4) & 0xf == 0xf);
+        dev_err!(self.dev.as_ref(), "G15 forensics: PMGR GFX +0x1e0={:x?} on={}\n", pm, gfx_on);
+        dev_err!(self.dev.as_ref(), "G15 forensics: ASC CPU_CONTROL={:x?}\n", rd(0x2_9240_0044));
+        if gfx_on {
+            let res = &(*self.dev).resources;
+            let lo = res.g15_sgx_peek32(0xd8c0) as u64 | (res.g15_sgx_peek32(0xd8c4) as u64) << 32;
+            let ad = res.g15_sgx_peek32(0xd8c8) as u64 | (res.g15_sgx_peek32(0xd8cc) as u64) << 32;
+            let legacy = res.g15_sgx_peek32(0x17030) as u64 | (res.g15_sgx_peek32(0x17034) as u64) << 32;
+            dev_err!(
+                self.dev.as_ref(),
+                "G15 forensics: FAULT_INFO(0xd8c0)={:#018x} FAULT_ADDR(0xd8c8)={:#018x} legacy 0x17030={:#018x}\n",
+                lo, ad, legacy
+            );
+            if lo & 1 != 0 {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "G15 forensics: fault valid: vm_slot={} unit={:#x} level={} read={} reason={}\n",
+                    (lo >> 17) & 0x3f, (lo >> 9) & 0xff, (lo >> 7) & 3, (lo >> 4) & 1, (lo >> 1) & 7
+                );
+            }
+        }
+    }
+
     fn g15_fail_stop(&self, why: &str) {
         if self.crashed.swap(true, Ordering::AcqRel) {
             return;
         }
         self.g15_recovery_snapshot(why);
+        self.g15_fail_stop_forensics();
         dev_err!(
             self.dev.as_ref(),
             "G15 fail-stop ({}): failing all jobs, GPU unusable until reboot\n",

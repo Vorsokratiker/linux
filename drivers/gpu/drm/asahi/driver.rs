@@ -51,6 +51,8 @@ pub(crate) struct AsahiData {
     pub(crate) g15_job_gate: Arc<crate::queue::G15JobGate>,
     /// I09 R8b: the bridge render bundle root installed, if any.
     pub(crate) g15_render_bridge: G15RenderBridge,
+    /// Render windows of dropped VMs, released by the next submit.
+    pub(crate) g15_dead_windows: crate::queue::g15_render_job::G15DeadWindowsList,
 }
 
 /// I09 R8b: the installed bridge bundle. Plain renders take a copy.
@@ -124,6 +126,10 @@ fn g15_accounting_show(
         "render_windows_live={}",
         crate::queue::g15_resources::g15_render_windows_live()
     )?;
+    let (pending, reaped, leaked) = crate::queue::g15_render_job::g15_dead_windows_counts();
+    writeln!(f, "dead_windows_pending={}", pending)?;
+    writeln!(f, "dead_windows_reaped={}", reaped)?;
+    writeln!(f, "dead_windows_leaked={}", leaked)?;
     match dev.gpu.as_any().downcast_ref::<gpu::GpuManagerG15V14_7>() {
         Some(gpu) => gpu.g15_write_accounting(f),
         None => Ok(()),
@@ -639,6 +645,7 @@ impl platform::Driver for AsahiDriver {
                 g15_pb_slots: crate::queue::g15_resources::G15PbSlotAllocator::new()?,
                 g15_job_gate: crate::queue::G15JobGate::new()?,
                 g15_render_bridge: Arc::pin_init(new_mutex!(None, "g15_render_bridge"), GFP_KERNEL)?,
+            g15_dead_windows: crate::queue::g15_render_job::new_dead_windows_list()?,
             });
 
             let ptr: *const AsahiData = &raw const **drm;
@@ -748,6 +755,7 @@ impl platform::Driver for AsahiDriver {
             g15_pb_slots: crate::queue::g15_resources::G15PbSlotAllocator::new()?,
             g15_job_gate: crate::queue::G15JobGate::new()?,
             g15_render_bridge: Arc::pin_init(new_mutex!(None, "g15_render_bridge"), GFP_KERNEL)?,
+            g15_dead_windows: crate::queue::g15_render_job::new_dead_windows_list()?,
         });
 
         let ptr: *const AsahiData = &raw const **drm;

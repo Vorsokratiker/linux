@@ -3806,6 +3806,13 @@ pub(crate) struct Buffer {
 
 #[versions(AGX)]
 impl Buffer::ver {
+    /// G15 (`g15_pb_unmap`): the Info's own block list `(GPU VA, bytes)`.
+    pub(crate) fn g15_block_list_range(&self) -> (u64, u64) {
+        let inner = self.inner.lock();
+        let bl = &inner.info.block_list;
+        (bl.gpu_va().get(), (bl.as_slice().len() * 4) as u64)
+    }
+
     /// FWVA of the buffer Info object (TA `+0x24` / 3D `+0x28`, PB descriptor).
     /// G15 render only.
     #[allow(dead_code)]
@@ -4191,7 +4198,25 @@ impl Buffer::ver {
             raw.block_count.store(count as u32, Ordering::Relaxed);
             raw.last_page.store(page_count - 1, Ordering::Relaxed);
         });
+        #[ver(G == G15)]
+        if *crate::module_parameters::g15_pb_bind.value() & 1 != 0 {
+            drop(inner);
+            self.g15_set_last_id(-1);
+        }
         Ok(())
+    }
+
+    /// `g15_pb_bind` bit0: BufferInfo +0x8 (`last_id`). macOS writes the PB
+    /// descriptor slot before each job and -1 after its completion.
+    pub(crate) fn g15_set_last_id(&self, id: i32) {
+        let inner = self.inner.lock();
+        inner.info.with(|raw, _inner| {
+            let p = core::ptr::addr_of!(raw.last_id) as *mut i32;
+            // SAFETY: `raw` is the live Info object; the firmware reads this
+            // word, nothing holds a Rust reference to it.
+            unsafe { core::ptr::write_volatile(p, id) };
+        });
+        crate::mem::sync();
     }
 
     /// Diagnostic: the first 32 words of the Info object as the GPU sees

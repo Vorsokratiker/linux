@@ -790,6 +790,39 @@ impl UatPageTable {
         Ok(matched == pages)
     }
 
+    /// G15 (macOS 8e PB unmap step 1): set AttrIndex 2 on every valid leaf
+    /// PTE in the range (0x...c03 -> 0x...c0b). Returns how many.
+    pub(crate) fn g15_attr2_pages_quiet(&mut self, iova_range: Range<u64>) -> Result<usize> {
+        let mut n = 0usize;
+        self.with_pages(iova_range, false, false, |_iova, ptes| {
+            for pte in ptes.iter() {
+                let v = pte.load(Ordering::Relaxed);
+                if v & PTE_TYPE_LEAF_TABLE != 0 {
+                    pte.store((v & !0x1c) | 0x8, Ordering::Relaxed);
+                    n += 1;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(n)
+    }
+
+    /// G15 experiment: zero every leaf PTE in the range, holes allowed.
+    /// Returns how many were valid.
+    pub(crate) fn g15_zero_pages_quiet(&mut self, iova_range: Range<u64>) -> Result<usize> {
+        let mut n = 0usize;
+        self.with_pages(iova_range, false, false, |_iova, ptes| {
+            for pte in ptes.iter() {
+                if pte.load(Ordering::Relaxed) & PTE_TYPE_LEAF_TABLE != 0 {
+                    n += 1;
+                }
+                pte.store(0, Ordering::Relaxed);
+            }
+            Ok(())
+        })?;
+        Ok(n)
+    }
+
     pub(crate) fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
         mod_pr_debug!("UATPageTable::unmap_pages: {:#x?}\n", iova_range);
         self.with_pages(iova_range, false, false, |iova, ptes| {
