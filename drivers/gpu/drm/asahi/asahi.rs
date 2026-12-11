@@ -214,6 +214,10 @@ kernel::module_platform_driver! {
             default: 3,
             description: "G15: most ordinary compute jobs of one client (VM) in flight at once, queued on the firmware ring behind the running one as macOS does; renders and other clients still run one job at a time and stop further joins while they wait. Above 1 also holds q4 +0x074 at 1 (macOS: active clients). 1 = one G15 job device-wide (before patch 0015). Runtime override: debugfs asahi/g15_inflight (1-4; 0 = this value). Default 3",
         },
+        g15_render_inflight: u32 {
+            default: 2,
+            description: "G15: most renders of one queue in flight at once (macOS on one TA/3D queue pair: the next pass's TA runs while the previous 3D still runs). Only Mesa renders with their own render target join, with g15_relink=0, g15_render_serial=0 and persistent fixed sections. 1 = one render at a time (before patch 0016). Runtime override: debugfs asahi/g15_render_inflight (1-4; 0 = this value). Default 2",
+        },
         g15_q4_hold: u32 {
             default: 0,
             description: "G15: 1 holds q4 +0x074 at 1 also with g15_inflight=1, instead of 0 -> 1 -> 0 around every job",

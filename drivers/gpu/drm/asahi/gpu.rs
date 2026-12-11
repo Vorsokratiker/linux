@@ -2930,6 +2930,21 @@ impl GpuManager::ver {
             )?;
             writeln!(
                 f,
+                "render_joins={}",
+                crate::queue::G15_RENDER_JOINS.load(Ordering::Relaxed)
+            )?;
+            writeln!(
+                f,
+                "render_joined_skipped_reap={}",
+                crate::queue::g15_render_job::G15_JOINED_SKIPPED_GC.load(Ordering::Relaxed)
+            )?;
+            writeln!(
+                f,
+                "deferred_uma_pools={}",
+                crate::queue::g15_render_job::G15_DEFERRED_UMA_POOLS.load(Ordering::Relaxed)
+            )?;
+            writeln!(
+                f,
                 "ring_overlap={}",
                 crate::workqueue::G15_RING_OVERLAP[0].load(Ordering::Relaxed)
             )?;
@@ -3734,7 +3749,7 @@ impl GpuManager::ver {
             // Once held it stays held, also if the runtime limit drops to 1
             // again: the per-job 0 -> 1 -> 0 rule cannot resume from 1.
             if *crate::module_parameters::g15_q4_hold.value() != 0
-                || crate::queue::g15_inflight_limit() > 1
+                || crate::queue::g15_overlap_enabled()
                 || G15_Q4_HELD.load(Ordering::Acquire)
             {
                 if !G15_Q4_HELD.swap(true, Ordering::AcqRel) {
@@ -4210,6 +4225,14 @@ impl GpuManager::ver {
             let rollback = ScopeGuard::new(|| self.g15_release_submission(reservation));
             let mut published_any = false;
             let fail_stop = |published: bool, err: Error| -> Error {
+                // Row 15: a pair that fails here otherwise leaves no trace
+                // (its fence error is all the client sees).
+                dev_err!(
+                    self.dev.as_ref(),
+                    "G15 render pair publish failed: {:?} (published_any={})\n",
+                    err,
+                    published
+                );
                 if published || err == ENOTRECOVERABLE {
                     self.crashed.store(true, Ordering::Release);
                     dev_err!(self.dev.as_ref(), "G15 silent fail-stop at gpu.rs:4144 (submit path)\n");

@@ -2739,8 +2739,10 @@ const PIPE_TA: Pipe = Pipe {
     evctl_index: 0,
     // constant: native EventControl +0x10; Linux checks its own PM record bank; same in all 7 refs
     evctl_effective_record_count: 0x50,
-    // derived: Linux slot/resource/pool selection, not an Apple ABI constant; not compared
-    sku_slot_count: 1,
+    // derived: Linux slot/resource/pool selection, not an Apple ABI constant; not compared.
+    //   Row 15: 4 (one per render in flight, `g15_render_inflight` <= 4; macOS: a new
+    //   SKU stream per pass, Pi run O); was 1
+    sku_slot_count: 4,
     // constant: largest captured SKU length (768 TA, 832 3D); same in all 7 refs
     sku_slot_stride: 0x300,
     // derived: Linux slot/resource/pool selection, not an Apple ABI constant; not compared
@@ -2788,8 +2790,10 @@ const PIPE_FRAG: Pipe = Pipe {
     evctl_index: 0,
     // constant: native EventControl +0x10; Linux checks its own PM record bank; same in all 7 refs
     evctl_effective_record_count: 0x50,
-    // derived: Linux slot/resource/pool selection, not an Apple ABI constant; not compared
-    sku_slot_count: 1,
+    // derived: Linux slot/resource/pool selection, not an Apple ABI constant; not compared.
+    //   Row 15: 4 (one per render in flight, `g15_render_inflight` <= 4; macOS: a new
+    //   SKU stream per pass, Pi run O); was 1
+    sku_slot_count: 4,
     // constant: largest captured SKU length (768 TA, 832 3D); same in all 7 refs
     sku_slot_stride: 0x340,
     // derived: Linux slot/resource/pool selection, not an Apple ABI constant; not compared

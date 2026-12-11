@@ -66,7 +66,7 @@ use super::g15_render::{
     G15PayloadRefs, G15RegFormulas, G15RenderInputs, G15UmaFields,
 };
 use super::g15_resources::*;
-use super::{common, G15JobSlot, G15UserBusy};
+use super::{common, G15Join, G15JobSlot, G15UserBusy, G15UserStatus};
 use kernel::dma_fence::{RawDmaFence, UserFence};
 use crate::channel::PipeType;
 use crate::driver::{AsahiDevRef, AsahiDevice};
@@ -276,6 +276,11 @@ pub(crate) struct G15DeadWindows {
     persistent_fixed: Option<Arc<G15PersistentFixed>>,
     windows: KVec<G15RenderVaWindow>,
     render_uma: Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+    /// Row 15: a retired render UMA pool (page list, Page Pool State). After
+    /// overlapped renders the GPU writes the pool's last returned pages
+    /// back into its page list only when the next pool runs (~100 ms after
+    /// the client's exit), so the list must stay mapped a while.
+    uma_pool: Option<crate::buffer::G15SharedComputeUmaPoolOwner>,
 }
 
 /// Device-wide list of dropped VMs' render windows awaiting release.
@@ -289,6 +294,38 @@ pub(crate) fn new_dead_windows_list() -> Result<G15DeadWindowsList> {
 static G15_DEAD_WINDOWS_PENDING: AtomicU64 = AtomicU64::new(0);
 static G15_DEAD_WINDOWS_REAPED: AtomicU64 = AtomicU64::new(0);
 static G15_DEAD_WINDOWS_LEAKED: AtomicU64 = AtomicU64::new(0);
+/// Row 15: joined renders that left the dead-client reap to a later render
+/// alone (g15_accounting `render_joined_skipped_reap`).
+pub(crate) static G15_JOINED_SKIPPED_GC: AtomicU64 = AtomicU64::new(0);
+
+/// Row 15: render UMA pools handed to the reap instead of dropped.
+pub(crate) static G15_DEFERRED_UMA_POOLS: AtomicU64 = AtomicU64::new(0);
+
+/// Row 15: keep a retired render UMA pool (descriptor already cleared) until
+/// the reap, at least `g15_reap_min_age_ms` later. On any failure the pool is
+/// leaked, never dropped early.
+pub(crate) fn g15_defer_retired_uma_pool(dev: &AsahiDevice, pool: crate::buffer::G15SharedComputeUmaPoolOwner) {
+    let dead = G15DeadWindows {
+        died: kernel::time::Instant::<kernel::time::Monotonic>::now(),
+        persistent_fixed: None,
+        windows: KVec::new(),
+        render_uma: None,
+        uma_pool: Some(pool),
+    };
+    let mut list = dev.g15_dead_windows.lock();
+    if list.reserve(1, GFP_KERNEL).is_err() {
+        G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+        core::mem::forget(dead);
+        return;
+    }
+    if let Err(err) = list.push_within_capacity(dead) {
+        G15_DEAD_WINDOWS_LEAKED.fetch_add(1, Ordering::Relaxed);
+        core::mem::forget(err.0);
+        return;
+    }
+    G15_DEAD_WINDOWS_PENDING.fetch_add(1, Ordering::Relaxed);
+    G15_DEFERRED_UMA_POOLS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// (pending, reaped, leaked) dead render windows.
 pub(crate) fn g15_dead_windows_counts() -> (u64, u64, u64) {
@@ -314,6 +351,7 @@ impl Drop for G15VmRenderWindows {
             persistent_fixed: self.persistent_fixed.take(),
             windows: core::mem::take(&mut self.windows),
             render_uma: self.render_uma.take(),
+            uma_pool: None,
         };
         if dead.persistent_fixed.is_none() && dead.windows.is_empty() && dead.render_uma.is_none() {
             return;
@@ -447,6 +485,7 @@ pub(crate) fn g15_teardown_release_windows(
                     persistent_fixed: None,
                     windows: deferred,
                     render_uma: None,
+                    uma_pool: None,
                 };
                 if let Some(dev) = wins.dev.as_ref() {
                     let mut list = dev.g15_dead_windows.lock();
@@ -751,6 +790,10 @@ impl G15VmRenderWindows {
     }
 }
 
+/// Row 15: timing records per render queue (one more than the most renders
+/// `g15_render_inflight` allows in flight).
+const G15_TIMING_RECORDS: usize = 5;
+
 /// Queue-lifetime render state, built by the first user render.
 pub(super) struct G15QueueRenderState {
     /// `G15KernelProfile::queue_key` of the profile that built it.
@@ -758,11 +801,15 @@ pub(super) struct G15QueueRenderState {
     res: Arc<G15RenderQueueResources>,
     /// Whether `g15_pb_desc_table[slot]` holds this queue's descriptor.
     pb_published: bool,
-    /// The GPU timing record every pass of this queue shares. The firmware
-    /// may still write it after a pass's completion is signalled; freeing it
-    /// per pass raced that and left q22 unserviced (firmware crash on the
-    /// unmap). One job runs at a time, so passes never overlap on it.
-    timing: Arc<G15RenderTimingRecord>,
+    /// The GPU timing records the passes of this queue rotate over (macOS:
+    /// 3-4, Pi run O). The firmware may still write one after a pass's
+    /// completion is signalled; freeing it per pass raced that and left q22
+    /// unserviced (firmware crash on the unmap), so they live with the
+    /// queue. Row 15: at most 4 renders are in flight, so passes in flight
+    /// never share one.
+    timing: KVec<Arc<G15RenderTimingRecord>>,
+    /// Index of the next pass's record.
+    timing_next: usize,
 }
 
 impl G15QueueRenderState {
@@ -1172,7 +1219,9 @@ impl G15RenderPairFinal::ver {
         };
         let (ta_state, frag_state) = (state(&self.channels[0]), state(&self.channels[1]));
         let retired = |s: &Option<Result<crate::buffer::G15ChannelTransportState>>| {
-            matches!(s, Some(Ok(s)) if s.doneptr == s.wptr)
+            // Row 15: with renders in flight the next pass may already sit on
+            // both rings; this pass's stamps have signalled.
+            matches!(s, Some(Ok(s)) if s.doneptr == s.wptr || super::g15_overlap_enabled())
         };
         let verified = self.error.is_none() && retired(&ta_state) && retired(&frag_state);
         if self.frag_partials > 0 {
@@ -1462,6 +1511,30 @@ fn callback(
 
 /// Whether this render is relinked (G2): `g15_relink=2` every render,
 /// `g15_relink=1` only renders Mesa marked `DRM_ASAHI_RENDER_G15_LONG_LISTS`.
+/// Row 15 (`g15_render_inflight` > 1): whether this render may join renders
+/// of its queue that are still in flight, and the queue's join key. Only a
+/// Mesa render with its own target (nothing for READBACK) whose fixed
+/// sections are the VM's persistent set; no relinker or serial TA -> 3D
+/// (both work on per-queue state between the two commands), no dump or
+/// dry run.
+pub(crate) fn g15_render_join(user: &G15UserRender, status: &Arc<G15UserStatus>) -> G15Join {
+    let p = |v: &u32| *v != 0;
+    let ok = super::g15_render_inflight_limit() > 1
+        && user.user_rt().is_some()
+        && user.sections_zeroed()
+        && p(module_parameters::g15_persist_fixed.value())
+        && !p(module_parameters::g15_render_payload_dump.value())
+        && !p(module_parameters::g15_render_serial.value())
+        && !p(module_parameters::g15_render_dump.value())
+        && !p(module_parameters::g15_render_dry_run.value())
+        && !g15_relink_wanted(user);
+    if ok {
+        G15Join::Render(Arc::as_ptr(status) as u64)
+    } else {
+        G15Join::No
+    }
+}
+
 pub(crate) fn g15_relink_wanted(user: &G15UserRender) -> bool {
     match *module_parameters::g15_relink.value() {
         0 => false,
@@ -1739,18 +1812,33 @@ impl super::Queue::ver {
             && *module_parameters::g15_render_payload_dump.value() == 0;
         if user.sections().iter().any(|s| s.fixed) {
             let dev: &AsahiDevice = &self.dev;
-            // The previous render of this VM holds the same fixed VAs until
-            // it completes. Wait until no G15 job is in flight (a job frees
-            // its resources before it releases the slot), then reclaim them.
-            core::mem::drop(G15JobSlot::acquire(dev, self.inner.g15_vm_id, false)?);
-            g15_wait_retire_age();
             let windows_owner = self.inner.g15_render_windows.as_ref().ok_or(EINVAL)?.clone();
+            // Row 15: a render that may join renders of its queue reuses the
+            // VM's persistent fixed set as it is; nothing is reclaimed, so it
+            // need not wait for the jobs in flight.
+            let reuse = g15_render_join(user, &self.inner.g15_user_status) != G15Join::No
+                && windows_owner.lock().persistent_fixed.as_ref().is_some_and(|p| p.matches(user));
+            if !reuse {
+                // The previous render of this VM holds the same fixed VAs
+                // until it completes. Wait until no G15 job is in flight (a
+                // job frees its resources before it releases the slot), then
+                // reclaim them.
+                core::mem::drop(G15JobSlot::acquire(dev, self.inner.g15_vm_id, G15Join::No)?);
+                g15_wait_retire_age();
+            }
             let mut windows = windows_owner.lock();
             windows.ensure(dev, &self.vm, kp.windows())?;
-            windows.collect_garbage();
+            if !reuse {
+                windows.collect_garbage();
+            }
             g15_stage(format_args!("prepare: VA windows ensured, garbage collected"))?;
             if persist {
                 persistent = windows.persistent_fixed.clone().filter(|p| p.matches(user));
+            }
+            if reuse && persistent.is_none() {
+                // Only this VM's own submits replace the set; one with a
+                // different layout raced this one. Mesa's layout is fixed.
+                return Err(EAGAIN);
             }
             if persistent.is_none() && windows.persistent_fixed.take().is_some() {
                 // A different layout (or the knob off): the old set was just
@@ -1972,10 +2060,16 @@ impl super::QueueInner::ver {
             // K7: waits while any other G15 job is in flight. A job's
             // completion clears this queue's `busy` before it frees the slot,
             // so the check after the wait fails only on a lost guard.
-            job.g15_job_slot = Some(G15JobSlot::acquire(&self.dev, self.g15_vm_id, false)?);
-            g15_wait_retire_age();
+            // Row 15: a render may join renders of its queue in flight.
+            let join = g15_render_join(user, &self.g15_user_status);
+            let slot = G15JobSlot::acquire(&self.dev, self.g15_vm_id, join)?;
+            let joined = slot.joined();
+            job.g15_job_slot = Some(slot);
+            if !joined {
+                g15_wait_retire_age();
+            }
             let t_slot = g15_now_ns();
-            if self.g15_user_status.busy.load(Ordering::Acquire) {
+            if !joined && self.g15_user_status.busy.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
             }
             g15_stage(format_args!("submit: job slot acquired"))?;
@@ -1985,9 +2079,18 @@ impl super::QueueInner::ver {
             let windows_owner = self.g15_render_windows.as_ref().ok_or(EINVAL)?.clone();
             let mut windows = windows_owner.lock();
             windows.ensure(dev, vm, kp.windows())?;
+            // Only allocations of retired jobs are garbage; this VM's renders
+            // still in flight (row 15: joined) hold theirs.
             windows.collect_garbage();
-            // Exited clients' windows, released while this job slot is held.
-            g15_reap_dead_windows(dev);
+            // Exited clients' windows need no G15 job in flight at all
+            // (their unmap). Row 15: a render that joined renders of its
+            // queue runs beside them, so it leaves the reap to the next
+            // render that holds the slot alone, or to a teardown.
+            if !joined {
+                g15_reap_dead_windows(dev);
+            } else {
+                G15_JOINED_SKIPPED_GC.fetch_add(1, Ordering::Relaxed);
+            }
             g15_stage(format_args!("submit: VA windows ensured, garbage collected"))?;
             let heaps = G15RenderHeaps {
                 dev,
@@ -2113,7 +2216,12 @@ impl super::QueueInner::ver {
             // per pass, zeroed, placed by the profile; kept until both
             // commands retired.
             let _m_timing = G15StageMark("timing record dropped");
-            let timing = self.g15_render_queue.as_ref().ok_or(EIO)?.timing.clone();
+            let timing = {
+                let st = self.g15_render_queue.as_mut().ok_or(EIO)?;
+                let i = st.timing_next % st.timing.len();
+                st.timing_next = (i + 1) % st.timing.len();
+                st.timing[i].clone()
+            };
             g15_stage(format_args!("submit: timing record at {:#x}", timing.gpu_va()))?;
             core::mem::drop(windows);
 
@@ -2249,7 +2357,7 @@ impl super::QueueInner::ver {
             // kernel output; completion is the fence's alone, so READBACK
             // returns nothing for it.
             let output_size = if rt.is_some() { user.target_size() as u32 } else { 0 };
-            let user_busy = G15UserBusy::arm(&self.g15_user_status, output_size)?;
+            let user_busy = G15UserBusy::arm(&self.g15_user_status, output_size, join != G15Join::No)?;
             // G2 workaround: what the relinker reads and writes for this pass.
             // Enabled but unbuildable fails the submit here, before anything
             // is published, rather than silently skipping the relink.
@@ -2392,9 +2500,16 @@ impl super::QueueInner::ver {
                         g15_page_list_rows("pre", list);
                     }
                 }
-                let timing = Arc::new(G15RenderTimingRecord::new(heaps, &kp.timing_record())?, GFP_KERNEL)?;
+                let mut timing = KVec::with_capacity(G15_TIMING_RECORDS, GFP_KERNEL)?;
+                for _ in 0..G15_TIMING_RECORDS {
+                    timing.push(
+                        Arc::new(G15RenderTimingRecord::new(heaps, &kp.timing_record())?, GFP_KERNEL)?,
+                        GFP_KERNEL,
+                    )?;
+                }
                 *state = Some(G15QueueRenderState {
                     timing,
+                    timing_next: 0,
                     key: kp.queue_key(),
                     res,
                     pb_published: false,

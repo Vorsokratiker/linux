@@ -856,7 +856,7 @@ impl<'a> G15SelectedJobSubmission::ver<'a> {
             // still holds unfinished ones (room is still checked).
             if (!first_submission
                 && state.doneptr != state.wptr
-                && crate::queue::g15_inflight_limit() <= 1)
+                && !crate::queue::g15_overlap_enabled())
                 || !Job::ver::g15_ring_has_room(&state, self.command_count)
             {
                 self.transport.fail_submission(first_submission);

@@ -80,6 +80,30 @@ fn g15_inflight_show(_: &(), f: &mut core::fmt::Formatter<'_>) -> core::fmt::Res
 
 /// Row 15: write 1..=4 to set the limit, 0 to fall back to `g15_inflight`.
 fn g15_inflight_store(_: &(), reader: &mut kernel::uaccess::UserSliceReader) -> Result {
+    let v = g15_read_limit(reader)?;
+    crate::queue::G15_INFLIGHT_RT.store(v, core::sync::atomic::Ordering::Relaxed);
+    pr_info!("G15 row 15: jobs in flight limit now {}\n", crate::queue::g15_inflight_limit());
+    Ok(())
+}
+
+/// Row 15: debugfs `asahi/g15_render_inflight`, the runtime render limit.
+fn g15_render_inflight_show(_: &(), f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    writeln!(f, "{}", crate::queue::g15_render_inflight_limit())
+}
+
+/// Row 15: write 1..=4, 0 to fall back to `g15_render_inflight`.
+fn g15_render_inflight_store(_: &(), reader: &mut kernel::uaccess::UserSliceReader) -> Result {
+    let v = g15_read_limit(reader)?;
+    crate::queue::G15_RENDER_INFLIGHT_RT.store(v, core::sync::atomic::Ordering::Relaxed);
+    pr_info!(
+        "G15 row 15: renders in flight limit now {}\n",
+        crate::queue::g15_render_inflight_limit()
+    );
+    Ok(())
+}
+
+/// Row 15: a limit 0..=4 written as ASCII digits.
+fn g15_read_limit(reader: &mut kernel::uaccess::UserSliceReader) -> Result<u32> {
     let mut buf = [0u8; 8];
     let n = reader.len().min(buf.len());
     reader.read_slice(&mut buf[..n])?;
@@ -92,9 +116,7 @@ fn g15_inflight_store(_: &(), reader: &mut kernel::uaccess::UserSliceReader) -> 
     if v > 4 {
         return Err(EINVAL);
     }
-    crate::queue::G15_INFLIGHT_RT.store(v, core::sync::atomic::Ordering::Relaxed);
-    pr_info!("G15 row 15: jobs in flight limit now {}\n", crate::queue::g15_inflight_limit());
-    Ok(())
+    Ok(v)
 }
 
 fn g15_accounting_show(
@@ -171,6 +193,7 @@ pub(crate) struct AsahiPlatformData<'bound> {
     // debugfs `asahi/g15_accounting`; holds a device reference until unbind.
     _g15_accounting: Option<Pin<KBox<debugfs::File<AsahiDevRef>>>>,
     _g15_inflight: Option<Pin<KBox<debugfs::File<()>>>>,
+    _g15_render_inflight: Option<Pin<KBox<debugfs::File<()>>>>,
     _drm: ARef<AsahiDevice>,
     _reg: drm::Registration<'bound, AsahiDriver>,
 }
@@ -702,6 +725,16 @@ impl platform::Driver for AsahiDriver {
                 GFP_KERNEL,
             )
             .ok();
+            let g15_render_inflight = KBox::pin_init(
+                g15_dir.read_write_callback_file(
+                    c_str!("g15_render_inflight"),
+                    (),
+                    &g15_render_inflight_show,
+                    &g15_render_inflight_store,
+                ),
+                GFP_KERNEL,
+            )
+            .ok();
 
             // E163 opens passive Queue create/destroy on top of E162. Queue
             // construction may exercise q22-tracked resource map/unmap, but no
@@ -718,6 +751,7 @@ impl platform::Driver for AsahiDriver {
                 _g15_pmp_sram: g15_pmp_sram_file,
                 _g15_accounting: g15_accounting,
                 _g15_inflight: g15_inflight,
+                _g15_render_inflight: g15_render_inflight,
                 _drm: drm,
                 _reg: reg,
             });
@@ -810,6 +844,7 @@ impl platform::Driver for AsahiDriver {
             _g15_pmp_sram: None,
             _g15_accounting: None,
             _g15_inflight: None,
+            _g15_render_inflight: None,
             _drm: drm,
             _reg: reg,
         })
