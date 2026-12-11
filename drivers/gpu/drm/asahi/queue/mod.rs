@@ -740,7 +740,12 @@ impl G15StockEmptyComputeChannelOwners {
     ) -> Result<G15UnpublishedStockEmptyPrepare> {
         let (channel_state_fwva, event_control_fwva, sku) =
             self.core
-                .select_event_and_sku(event_index, state_sequence, sku_index)?;
+                .select_event_and_sku(
+                    event_index,
+                    state_sequence,
+                    sku_index,
+                    *crate::module_parameters::g15_evctl_count.value() & 1,
+                )?;
         let (page_pool_state_fwva, hwmetrics_fwva, hardware_buffer_id) =
             self.core.lease_uma_and_hwmetrics(
                 uma_pool,
@@ -1611,7 +1616,9 @@ impl G15StockEmptyAssetGuards::ver {
         state_sequence: u32,
         priority: u32,
     ) -> Result<G15ArmedUnpublishedStockEmptyPrepare::ver> {
-        g15_render_job::g15_wait_retire_age();
+        g15_render_job::g15_wait_retire_age_us(
+            *crate::module_parameters::g15_compute_reseed_min_age_us.value(),
+        );
         let (arm, event_index, sku_index) = self.pipe.bind_phase1(&mut owners.core, fence)?;
 
         match owners.prepare_unpublished_phase1(

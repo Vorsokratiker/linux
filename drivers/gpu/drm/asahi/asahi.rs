@@ -183,8 +183,8 @@ kernel::module_platform_driver! {
             description: "G15 F2 fallback (default 0): 1 writes R9 built-in sections through the old staged apply_section copy instead of the in-place clear",
         },
         g15_reseed_min_age_us: u32 {
-            default: 300,
-            description: "G15: hold a render's lease/reseed until the previous render finished at least this many us ago (firmware retirement window, F2; 0: off)",
+            default: 0,
+            description: "G15: hold a render's lease/reseed until the previous render finished at least this many us ago (F2; default 0: with g15_evctl_count bit 1 renders run back to back; 300 was needed without it)",
         },
         g15_retire_trace: u32 {
             default: 0,
@@ -205,6 +205,14 @@ kernel::module_platform_driver! {
         g15_evctl_clean: u32 {
             default: 0,
             description: "G15 F2 experiment: DC CVAC each reseeded event-control stamp and control block",
+        },
+        g15_evctl_count: u32 {
+            default: 3,
+            description: "G15 F2: after reseeding an event-control state, set its stamp to the number of commands that use the state (1 per Linux command; macOS raises it once per queued command). Bit 0: compute (1), bit 1: render (2 on the 3D lease's state, which the TA and 3D commands share; 0 on the TA lease's unused one); 0: leave it at 0 (old behaviour)",
+        },
+        g15_compute_reseed_min_age_us: u32 {
+            default: 0,
+            description: "G15: like g15_reseed_min_age_us, for compute submissions (default 0: with g15_evctl_count bit 0 set, 8500 back-to-back compute jobs ran without the wait)",
         },
         g15_sku_clean: u32 {
             default: 0,
