@@ -1139,6 +1139,12 @@ pub(crate) struct HeapAllocator {
 }
 
 impl HeapAllocator {
+    /// Bytes of allocations not yet released, garbage included (collect the
+    /// garbage first to count only live allocations).
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.mm.with_inner(|inner| inner.allocated)
+    }
+
     /// Create a new HeapAllocator for a given `Vm` and address range.
     #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]

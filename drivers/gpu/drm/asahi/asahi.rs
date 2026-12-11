@@ -202,6 +202,14 @@ kernel::module_platform_driver! {
             default: 0,
             description: "G15 F2 discriminator: write this many KiB of unrelated kernel memory before each render publish",
         },
+        g15_perf_boost: u32 {
+            default: 0,
+            description: "G15 clock experiment: at the first submission write the ADT performance-boost words into q4 (+0x98 min util, +0x9c CE step, +0xa4 valid); 2 also sets +0x90 target to g15_perf_target",
+        },
+        g15_perf_target: u32 {
+            default: 0,
+            description: "G15 clock experiment: q4 +0x90 performance target written when g15_perf_boost=2",
+        },
         g15_evctl_clean: u32 {
             default: 0,
             description: "G15 F2 experiment: DC CVAC each reseeded event-control stamp and control block",
@@ -331,11 +339,67 @@ kernel::module_platform_driver! {
             description: "G2 experiment: publish the TA command first and the 3D command only after the TA completion stamp changes (bounded 1 s), instead of 3D first with its Barrier waiting on TA (0: off)",
         },
         g15_q22_drain_ms: u32 {
-            default: 0,
+            default: 2000,
             description: "G15 experiment: q22 drain deadline before a shared bank-1 unmap, in ms (0: Apple's 150)",
         },
-        g15_q22_wake_kick: u32 {
+        g15_q22_apple_release: u32 {
+            default: 1,
+            description: "G15: release a range-8 kernel object as macOS 14.8.3 does: PTEs uncached, one q22 record {va, 0, ctx 0x40, 1, flags 2}, kick, wait drained, then clear PTEs (0: old per-page records with phys pages)",
+        },
+        g15_q22_map_records: u32 {
+            default: 1,
+            description: "G15 experiment: post a q22 record when a bank-1 object is mapped (0: no map records, as macOS 14.8.3 in the 2026-12-04 traces)",
+        },
+        g15_bank1_va_rest_ms: u32 {
             default: 0,
+            description: "G15 experiment: keep a freed range-7 bank-1 VA reserved this many ms before another object may get it (0: reuse at once)",
+        },
+        g15_bank1_release_defer_ms: u32 {
+            default: 0,
+            description: "G15 experiment: keep a dropped bank-1 object mapped this many ms before its q22 release/unmap runs (0: release at once). macOS keeps the parameter-buffer Info of an exited client 5-8 s",
+        },
+        g15_q22_range7_unmap_records: u32 {
+            default: 1,
+            description: "G15 experiment: post a q22 unmap record when a range-7 bank-1 object is freed (0: none, as macOS 14.8.3 posts only range-8 release records; the PTEs are still cleared after a drain)",
+        },
+        g15_reap_parts: u32 {
+            default: 3,
+            description: "G15 experiment: which parts of a dead client's render memory the reap frees: bit0 window heaps (TVB, TPC, ctx-switch) with their fixed sections, bit1 render UMA heap; parts not selected stay leaked",
+        },
+        g15_pb_bind: u32 {
+            default: 0,
+            description: "G15 experiment, PB slot protocol as macOS 14.8.3: bit0 BufferInfo +0x8 (last_id) = PB slot before each render job, -1 after its completion (and -1 when the TVB blocks are installed); bit1 rewrite the PB descriptor record's first qword before every render job; bit2 leave the PB descriptor and UMA page-pool records as they are at queue teardown (no zeroing; the next owner rewrites them)",
+        },
+        g15_teardown_release: u32 {
+            default: 1,
+            description: "G15 experiment (macOS 8d order): the last queue of a client frees the VM's render windows and render UMA heap in its teardown, after the firmware release and with the job slot held, while the VM still owns its context (1); 2: only zero their PTEs and keep (leak) the pages; 0: hand them to the dead-windows reap at a later submit",
+        },
+        g15_teardown_unmap_parts: u32 {
+            default: 3,
+            description: "G15 experiment, with g15_teardown_release=2: which ranges get their PTEs zeroed: bit0 the window heaps, bit1 the render UMA heap (pages always kept)",
+        },
+        g15_bind_flush: u32 {
+            default: 0,
+            description: "G15 experiment: bit0 flush the whole GPU TLB (tlbi_all) instead of the slot's ASID when a VM takes a slot; bit1 also flush it all on every bind, even of the same VM to its old slot; bit2 flush it all after the teardown unmap (g15_teardown_release=2)",
+        },
+        g15_pb_unmap: u32 {
+            default: 0,
+            description: "G15 experiment (macOS 8e): at queue teardown, after the firmware release, unmap the parameter buffer's block list and then its page list from the client's context with the user-slot handoff protocol (AttrIndex 2, flush[slot] addr/size/0xdead-tagged addr, state 2, PTEs 0, state 0)",
+        },
+        g15_gptbat_inval_low32: u32 {
+            default: 0,
+            description: "G15 experiment (macOS 8e context invalidate): when a VM is dropped, its GPTBAT entry keeps only the low 32 bits of each qword with the valid bit clear (0: clear only the valid bit)",
+        },
+        g15_teardown_keep_tvb: u32 {
+            default: 2,
+            description: "G15 experiment, with g15_teardown_release=1: 1 keep (leak, mapped) the render windows below range 5 (eGartRange-1 TVB/TPC/ctxswitch at 0x10_xxxx_xxxx), free the other windows and the render UMA heap; 2 hand those windows to the reap, freed after g15_reap_min_age_ms",
+        },
+        g15_reap_min_age_ms: u32 {
+            default: 1100,
+            description: "G15 experiment: the reap frees a dead client's render memory only when the client died at least this many ms ago (0: at the next submit)",
+        },
+        g15_q22_wake_kick: u32 {
+            default: 1,
             description: "G15 experiment: send the firmware kick doorbell before each q22 drain note (0: the note alone, as Apple)",
         },
         g15_omit_ane_doorbell: u32 {

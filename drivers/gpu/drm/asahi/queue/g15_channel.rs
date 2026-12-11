@@ -1481,6 +1481,10 @@ impl G15RenderChannel::ver {
 
     /// Zero UMA descriptor-table record `id` ([`G15RenderPoolRef`]).
     fn clear_uma_descriptor(dev: &AsahiDevRef, id: u32) -> Result {
+        // `g15_pb_bind` bit2: macOS leaves the record for the next owner.
+        if *crate::module_parameters::g15_pb_bind.value() & 4 != 0 {
+            return Ok(());
+        }
         (**dev)
             .gpu
             .as_any()

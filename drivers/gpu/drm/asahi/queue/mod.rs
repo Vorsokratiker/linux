@@ -4241,11 +4241,29 @@ impl Drop for Queue::ver {
                     core::mem::forget(resources);
                 }
             } else if let Some(render) = self.inner.g15_render_queue.take() {
+                // Experiment (trace 8e): macOS unmaps the PB block list, then
+                // the page list, from the dead client's slot with the handoff
+                // user-slot protocol, after the exit ContextOp.
+                if *crate::module_parameters::g15_pb_unmap.value() != 0 && self.g15_teardown_slot.is_some() {
+                    let (bva, bsize) = self.inner.buffer.g15_block_list_range();
+                    let mut ranges = [(bva, bsize), (0, 0)];
+                    if let Some((pva, plen)) = render.tvb_page_list() {
+                        ranges[1] = (pva, plen as u64);
+                    }
+                    for (va, size) in ranges.iter().copied().filter(|r| r.1 != 0) {
+                        match self.vm.g15_pb_unmap(va, size) {
+                            Ok((slot, n)) => pr_info!("G15 PB unmap: {:#x}+{:#x} slot {} zeroed {}\n", va, size, slot as i64, n),
+                            Err(e) => pr_err!("G15 PB unmap: {:#x}+{:#x} failed: {:?}\n", va, size, e),
+                        }
+                    }
+                }
                 // W6: zero g15_pb_desc_table[slot] before the per-queue
                 // resources can drop. A pass still in flight holds its own
                 // reference, so the slot lease outlives it either way.
+                let keep_records = *crate::module_parameters::g15_pb_bind.value() & 4 != 0;
                 let cleared = match render.published_pb_slot() {
                     None => Ok(()),
+                    Some(_) if keep_records => Ok(()),
                     Some(slot) => (*self.dev)
                         .gpu
                         .clone()
@@ -4270,6 +4288,20 @@ impl Drop for Queue::ver {
             drop(self.q_vtx.take());
             drop(self.q_frag.take());
             drop(self.inner._g15_fw_queue_resources.take());
+            // Experiment (trace 8d): free the client's render memory now,
+            // after the firmware release, still holding the job slot.
+            if !retain_selected
+                && self.g15_teardown_slot.is_some()
+                && *crate::module_parameters::g15_teardown_release.value() != 0
+            {
+                if let Some(w) = self.inner.g15_render_windows.take() {
+                    let mode = *crate::module_parameters::g15_teardown_release.value();
+                    g15_render_job::g15_teardown_release_windows(w, &self.vm, mode);
+                }
+                // Fallback for the deferred TVB free (keep_tvb=2): exits also
+                // reap old entries, not only render submits. Job slot held.
+                g15_render_job::g15_reap_dead_windows(&self.dev);
+            }
         }
 
         // The inner state (TA payload, PM arrays, notifier, ...) is

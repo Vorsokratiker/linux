@@ -1614,6 +1614,26 @@ impl G15SharedBank1PageTable {
         Ok(())
     }
 
+    /// macOS release step 1 for a range-8 object: rewrite each mapped leaf
+    /// with the same PA and AttrIndex 2 (0x443 -> 0x44b).
+    fn release_reprot_range8(&mut self, iova_range: Range<u64>) -> Result {
+        let count = self.validate_range(&iova_range)?;
+        self.validate_parents()?;
+        if !G15_GART_RANGE8.contains(&iova_range.start) {
+            return Err(EINVAL);
+        }
+        for page in 0..count {
+            let iova = iova_range.start + (page * UAT_PGSZ) as u64;
+            let pte = self.read_leaf(iova)?;
+            if pte & !self.oas_mask & !(UAT_PGMSK as u64) == Self::RANGE8_LEAF_BITS & !(UAT_PGMSK as u64)
+                && pte & UAT_PGMSK as u64 == Self::RANGE8_LEAF_BITS & UAT_PGMSK as u64
+            {
+                self.write_leaf(iova, (pte & !0x1c) | 0x8)?;
+            }
+        }
+        Ok(())
+    }
+
     fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
         let count = self.validate_range(&iova_range)?;
         self.validate_parents()?;
@@ -1843,6 +1863,10 @@ pub(crate) struct G15MappingNotifier {
     // reconstructed startup/runtime lifetime: bootstrap resource mappings are
     // established while false; later dynamic changes are q22-visible once true.
     active: bool,
+    /// Freed range-7 VA nodes resting before reuse (g15_bank1_va_rest_ms).
+    va_rest: KVec<(Instant<Monotonic>, mm::Node<(), G15SharedBank1MappingInner>)>,
+    /// Dropped bank-1 objects whose release waits (g15_bank1_release_defer_ms).
+    deferred: KVec<(Instant<Monotonic>, G15SharedBank1Mapping)>,
 }
 
 /// Cloneable, debug-safe strong owner for the q22 producer. Kernel Mutex does
@@ -1913,6 +1937,8 @@ impl G15MappingNotifier {
             dev: dev.into(),
             backing,
             active: false,
+            va_rest: KVec::new(),
+            deferred: KVec::new(),
         }
     }
 
@@ -2197,6 +2223,44 @@ impl G15MappingNotifier {
         Ok(())
     }
 
+    /// macOS 14.8.3 release record for one range-8 kernel object (traced
+    /// 2026-12-04): {va, 0, context 0x40, count 1, flags 2}, one record per
+    /// object (first page), no physical page.
+    fn publish_apple_release(&mut self, addr: u64) -> Result {
+        if !G15_GART_RANGE8.contains(&addr) {
+            return Err(EINVAL);
+        }
+        let dev = self.dev.clone();
+        self.backing.with_mut(|raw, _inner| -> Result {
+            let write = raw.state.write_idx.load(Ordering::Relaxed);
+            let mut read = raw.state.read_idx.load(Ordering::Relaxed);
+            if write >= Self::RING_LEN || read >= Self::RING_LEN {
+                dev_err!(dev.as_ref(), "MMU: invalid G15 q22 cursors read={} write={}\n", read, write);
+                return Err(EIO);
+            }
+            let next = (write + 1) & 0xff;
+            let start = Instant::<Monotonic>::now();
+            while next == read {
+                if start.elapsed() > Delta::from_millis(150) {
+                    return Err(ETIMEDOUT);
+                }
+                core::hint::spin_loop();
+                read = raw.state.read_idx.load(Ordering::Relaxed);
+            }
+            raw.ring[write as usize] = fw::initdata::raw::G15CacheFlushEntry {
+                addr: fw::types::U64(addr),
+                phys_page_4k: fw::types::U32(0),
+                secure_context_id: fw::types::U32(0x40),
+                fw_page_count: 1,
+                mapping_flags: fw::initdata::raw::G15_MAP_FLAG_SPECIAL_APERTURE,
+                reserved_14: fw::types::U32(0),
+            };
+            fence(Ordering::SeqCst);
+            raw.state.write_idx.store(next, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
     /// Exact G15 SecureGart lifetime fence used after unmap notification and
     /// before the host tears down the corresponding PTE/VA. Apple sends the
     /// q22 FWCTL note unconditionally, then waits until firmware has consumed
@@ -2271,6 +2335,35 @@ impl G15MappingNotifier {
                 // further change to memory it can see (PTE removal, class
                 // restores) has crashed it, so fail-stop now: callers and
                 // teardown then keep every firmware-visible mapping.
+                // Diagnostic: the records around the stall (the ring keeps
+                // consumed entries, so read-4.. shows what came before).
+                self.backing.with(|raw, _inner| {
+                    let from = read.wrapping_sub(4) & 0xff;
+                    let n = (write.wrapping_sub(from) & 0xff).min(64);
+                    for k in 0..n {
+                        let i = ((from + k) & 0xff) as usize;
+                        let e = raw.ring[i];
+                        let mark = if i as u32 == read { " <read" } else { "" };
+                        let (va, ph, cx, cn, fl) = (
+                            e.addr.0,
+                            e.phys_page_4k.0,
+                            e.secure_context_id.0,
+                            e.fw_page_count,
+                            e.mapping_flags,
+                        );
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "  q22 ring[{}]{} va={:#x} phys4k={:#x} ctx={:#x} cnt={} flags={:#x}\n",
+                            i,
+                            mark,
+                            va,
+                            ph,
+                            cx,
+                            cn,
+                            fl
+                        );
+                    }
+                });
                 self.dev.gpu.g15_fail_stop("q22 drain timeout");
                 return Err(ETIMEDOUT);
             }
@@ -2295,6 +2388,8 @@ pub(crate) struct G15SharedBank1Mapping {
     notifier: Option<Arc<Mutex<G15MappingNotifier>>>,
     notify_mode: G15MappingNotifyMode,
     phys_pages: KVec<u64>,
+    /// Set on a mapping taken out of the deferred list: release it now.
+    no_defer: bool,
 }
 
 impl G15SharedBank1Mapping {
@@ -2306,6 +2401,53 @@ impl G15SharedBank1Mapping {
 
 impl Drop for G15SharedBank1Mapping {
     fn drop(&mut self) {
+        let defer_ms = *crate::module_parameters::g15_bank1_release_defer_ms.value();
+        if defer_ms != 0 && !self.no_defer && self.notify_mode == G15MappingNotifyMode::Immediate {
+            if let Some(notifier) = self.notifier.clone() {
+                let limit = Delta::from_millis(defer_ms.into());
+                let mut expired: KVec<G15SharedBank1Mapping> = KVec::new();
+                let mut parked = false;
+                {
+                    let mut n = notifier.lock();
+                    if n.is_active() && n.deferred.reserve(1, GFP_KERNEL).is_ok() {
+                        while n.deferred.first().is_some_and(|(t, _)| t.elapsed() >= limit) {
+                            let (_, mut old) = n.deferred.remove(0).unwrap();
+                            old.no_defer = true;
+                            if let Err(e) = expired.push(old, GFP_KERNEL) {
+                                // push dropped it already (released now).
+                                let _ = e;
+                            }
+                        }
+                        let me = G15SharedBank1Mapping {
+                            node: self.node.take(),
+                            inner: self.inner.clone(),
+                            notifier: self.notifier.clone(),
+                            notify_mode: self.notify_mode,
+                            phys_pages: core::mem::take(&mut self.phys_pages),
+                            no_defer: false,
+                        };
+                        match n.deferred.push_within_capacity((Instant::<Monotonic>::now(), me)) {
+                            Ok(()) => parked = true,
+                            Err(e) => {
+                                let (_, mut me) = e.0;
+                                self.node = me.node.take();
+                                self.phys_pages = core::mem::take(&mut me.phys_pages);
+                                me.no_defer = true;
+                                core::mem::forget(me);
+                            }
+                        }
+                    }
+                }
+                // Release the expired ones outside the notifier lock.
+                core::mem::drop(expired);
+                if parked {
+                    return;
+                }
+            }
+        }
+        if self.node.is_none() {
+            return;
+        }
         let node = self.node.take().unwrap();
         let iova = node.start();
         let size = node.mapped_size;
@@ -2317,6 +2459,40 @@ impl Drop for G15SharedBank1Mapping {
             self.notifier.is_some()
         ));
         if let Some(notifier) = self.notifier.as_ref() {
+            let apple = *crate::module_parameters::g15_q22_apple_release.value() != 0
+                && G15_GART_RANGE8.contains(&iova);
+            if apple {
+                let mut notifier = notifier.lock();
+                let publish = match self.notify_mode {
+                    G15MappingNotifyMode::Immediate => true,
+                    G15MappingNotifyMode::AfterActivation => notifier.is_active(),
+                };
+                if publish {
+                    // macOS order: PTEs to AttrIndex 2, one record, kick,
+                    // wait until drained, then clear the PTEs (below).
+                    {
+                        let mut shared = self.inner.lock();
+                        if let Some(bank1) = shared.g15_shared_bank1.as_mut() {
+                            let _ = bank1
+                                .page_table
+                                .release_reprot_range8(iova..(iova + size as u64));
+                        }
+                    }
+                    fence(Ordering::SeqCst);
+                    mem::sync();
+                    let ok = notifier.publish_apple_release(iova).is_ok()
+                        && notifier.drain_before_unmap().is_ok();
+                    if !ok {
+                        pr_err!(
+                            "MMU: G15 q22 release of {:#x}:{:#x} not drained; preserving PTE and VA reservation\n",
+                            iova,
+                            size
+                        );
+                        core::mem::forget(node);
+                        return;
+                    }
+                }
+            } else {
             let mut notifier = notifier.lock();
             let publish = match self.notify_mode {
                 G15MappingNotifyMode::Immediate => true,
@@ -2328,8 +2504,10 @@ impl Drop for G15SharedBank1Mapping {
                 publish,
                 notifier.is_active()
             ));
+            let skip_record = G15_GART_RANGE7.contains(&iova)
+                && *crate::module_parameters::g15_q22_range7_unmap_records.value() == 0;
             if publish {
-                if notifier.publish_unmapping(iova, &self.phys_pages).is_err() {
+                if !skip_record && notifier.publish_unmapping(iova, &self.phys_pages).is_err() {
                     pr_err!(
                         "MMU: failed to publish G15 shared bank-1 unmapping {:#x}:{:#x}; preserving PTE and VA reservation\n",
                         iova,
@@ -2365,6 +2543,7 @@ impl Drop for G15SharedBank1Mapping {
                     "bank1 unmap {:#x}: q22 drained",
                     iova
                 ));
+            }
             }
         }
         crate::debug::g15_trace(format_args!(
@@ -2402,6 +2581,35 @@ impl Drop for G15SharedBank1Mapping {
             "bank1 unmap {:#x}: TLBI done; releasing VA node",
             iova
         ));
+        let rest_ms = *crate::module_parameters::g15_bank1_va_rest_ms.value();
+        if rest_ms != 0 && G15_GART_RANGE7.contains(&iova) {
+            if let Some(notifier) = self.notifier.as_ref() {
+                let limit = Delta::from_millis(rest_ms.into());
+                let mut expired: KVec<mm::Node<(), G15SharedBank1MappingInner>> = KVec::new();
+                let mut node = Some(node);
+                {
+                    let mut n = notifier.lock();
+                    // Take out the nodes whose rest is over (oldest first).
+                    while n.va_rest.first().is_some_and(|(t, _)| t.elapsed() >= limit) {
+                        let (_, old) = n.va_rest.remove(0).unwrap();
+                        if let Err(e) = expired.push(old, GFP_KERNEL) {
+                            core::mem::drop(e);
+                        }
+                    }
+                    if n.va_rest.reserve(1, GFP_KERNEL).is_ok() {
+                        if let Some(nd) = node.take() {
+                            if let Err(e) = n.va_rest.push_within_capacity((Instant::<Monotonic>::now(), nd)) {
+                                node = Some(e.0 .1);
+                            }
+                        }
+                    }
+                }
+                // Release outside the notifier lock.
+                core::mem::drop(expired);
+                core::mem::drop(node);
+                return;
+            }
+        }
         core::mem::drop(node);
     }
 }
@@ -2568,7 +2776,7 @@ impl G15SharedBank1 {
             let publish = match notify_mode {
                 G15MappingNotifyMode::Immediate => true,
                 G15MappingNotifyMode::AfterActivation => q22.is_active(),
-            };
+            } && *crate::module_parameters::g15_q22_map_records.value() != 0;
             if publish {
                 if let Err(err) = q22.publish_mapping(base, &phys_pages) {
                     // Native G15 ordering is secure-GART map first, q22 publication
@@ -2601,6 +2809,7 @@ impl G15SharedBank1 {
         }
 
         Ok(G15SharedBank1Mapping {
+            no_defer: false,
             node: Some(node),
             inner: self.inner.clone(),
             notifier,
@@ -2774,6 +2983,33 @@ impl HandoffFlush {
         flush.state.store(1, Ordering::Relaxed);
     }
 
+    /// G15, macOS 8e user-slot PB unmap, step 2: addr, size, addr again,
+    /// addr tagged 0xdead in the top 16 bits, state 2 written by the kernel.
+    fn g15_user_release_begin(&self, start: u64, size: u64) {
+        // SAFETY: Per the type invariant, this is safe
+        let flush = unsafe { self.0.as_ref().unwrap() };
+        let state = flush.state.load(Ordering::Relaxed);
+        if state != 0 {
+            pr_err!("Handoff: G15 user release: expected flush state 0, got {}\n", state);
+        }
+        flush.addr.store(start, Ordering::Relaxed);
+        flush.size.store(size, Ordering::Relaxed);
+        flush.addr.store(start, Ordering::Relaxed);
+        flush.addr.store((0xdead_u64 << 48) | (start & 0xffff_ffff_ffff), Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        flush.state.store(2, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Step 4: state back to 0.
+    fn g15_user_release_end(&self) {
+        // SAFETY: Per the type invariant, this is safe
+        let flush = unsafe { self.0.as_ref().unwrap() };
+        fence(Ordering::SeqCst);
+        flush.state.store(0, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
     /// Complete a flush operation for the coprocessor
     fn end_flush(&self) {
         // SAFETY: Per the type invariant, this is safe
@@ -2787,6 +3023,54 @@ impl HandoffFlush {
 }
 
 impl Vm {
+    /// G15 (`g15_pb_unmap`): macOS 8e protocol to unmap a parameter-buffer
+    /// list from a user context: PTEs to AttrIndex 2, handoff flush[slot]
+    /// {addr, size, addr, 0xdead<<48|addr, state 2}, PTEs 0, state 0. No
+    /// FWCtl, no kick, no lock. Returns (slot, PTEs zeroed).
+    pub(crate) fn g15_pb_unmap(&self, va: u64, size: u64) -> Result<(u32, usize)> {
+        let start = va & !(UAT_PGMSK as u64);
+        let end = (va + size + UAT_PGMSK as u64) & !(UAT_PGMSK as u64);
+        let range = start..end;
+        let mut inner = self.inner.exec_lock(None, false)?;
+        let Some(slot) = inner.slot() else {
+            let n = inner.page_table.g15_zero_pages_quiet(range)?;
+            return Ok((u32::MAX, n));
+        };
+        let tlbi = |asid: u32| {
+            fence(Ordering::SeqCst);
+            mem::tlbi_range(asid as u8, start as usize, (end - start) as usize);
+            mem::sync();
+        };
+        inner.page_table.g15_attr2_pages_quiet(range.clone())?;
+        tlbi(slot);
+        let uat_inner = inner.uat_inner.clone();
+        let flush = uat_inner.lock_flush(slot);
+        flush.g15_user_release_begin(va, size);
+        let n = inner.page_table.g15_zero_pages_quiet(range)?;
+        tlbi(slot);
+        flush.g15_user_release_end();
+        Ok((slot, n))
+    }
+
+    /// G15 experiment (`g15_teardown_release=2`): zero the PTEs of a
+    /// driver-owned range without freeing what they map, then flush the TLB
+    /// range. Returns how many PTEs were valid.
+    pub(crate) fn g15_zero_ptes(&self, range: Range<u64>) -> Result<usize> {
+        let mut inner = self.inner.exec_lock(None, false)?;
+        let n = inner.page_table.g15_zero_pages_quiet(range.clone())?;
+        if let Some(asid) = inner.slot() {
+            fence(Ordering::SeqCst);
+            mem::tlbi_range(asid as u8, range.start as usize, (range.end - range.start) as usize);
+            mem::sync();
+        }
+        if *module_parameters::g15_bind_flush.value() & 4 != 0 {
+            fence(Ordering::SeqCst);
+            mem::tlbi_all();
+            mem::sync();
+        }
+        Ok(n)
+    }
+
     /// The VM's unique id (G15 job-slot owner tracking).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -3339,12 +3623,20 @@ impl Drop for VmInner {
                 if g15_banked {
                     // Apple invalidateGPTBATEntry() preserves both roots/context IDs
                     // and clears only the valid bit in both adjacent qwords.
+                    // g15_gptbat_inval_low32 (trace 8e): macOS 14.8.3 keeps
+                    // only the low 32 bits of each qword, valid bit clear
+                    // (0x0006_0100_cdfd_4001 -> 0xcdfd_4000).
+                    let mask = if *module_parameters::g15_gptbat_inval_low32.value() != 0 {
+                        0xffff_ffff_u64 & !TTBR_VALID
+                    } else {
+                        !TTBR_VALID
+                    };
                     uat_inner.ttbs()[idx]
                         .ttb0
-                        .store(ttb_cur & !TTBR_VALID, Ordering::SeqCst);
+                        .store(ttb_cur & mask, Ordering::SeqCst);
                     uat_inner.ttbs()[idx]
                         .ttb1
-                        .store(ttb1_cur & !TTBR_VALID, Ordering::SeqCst);
+                        .store(ttb1_cur & mask, Ordering::SeqCst);
                 } else {
                     uat_inner.ttbs()[idx].ttb0.store(0, Ordering::SeqCst);
                     uat_inner.ttbs()[idx].ttb1.store(0, Ordering::SeqCst);
@@ -3369,6 +3661,44 @@ impl Drop for VmInner {
 }
 
 impl Uat {
+    /// G15 fail-stop forensics (read-only): handoff header, every flush
+    /// slot that is not idle, every GPTBAT entry with a nonzero qword.
+    /// Uses try_lock so it never waits on a lock the failing path may hold.
+    pub(crate) fn g15_forensics(&self) {
+        let Some(sh) = self.inner.shared.try_lock() else {
+            pr_err!("G15 forensics: UAT lock busy, handoff/GPTBAT not read\n");
+            return;
+        };
+        let h = sh.handoff();
+        pr_err!(
+            "G15 forensics: handoff magic_ap={:#x} magic_fw={:#x} lock_ap={} lock_fw={} turn={} cur_slot={:#x} unk2={:#x} unk3={:#x}\n",
+            h.magic_ap.load(Ordering::Relaxed),
+            h.magic_fw.load(Ordering::Relaxed),
+            h.lock_ap.load(Ordering::Relaxed),
+            h.lock_fw.load(Ordering::Relaxed),
+            h.turn.load(Ordering::Relaxed),
+            h.cur_slot.load(Ordering::Relaxed),
+            h.unk2.load(Ordering::Relaxed),
+            h.unk3.load(Ordering::Relaxed)
+        );
+        for (i, f) in h.flush.iter().enumerate() {
+            let (s, a, z) = (
+                f.state.load(Ordering::Relaxed),
+                f.addr.load(Ordering::Relaxed),
+                f.size.load(Ordering::Relaxed),
+            );
+            if s != 0 || a != 0 || z != 0 {
+                pr_err!("G15 forensics: flush[{}] state={:#x} addr={:#x} size={:#x}\n", i, s, a, z);
+            }
+        }
+        for (i, t) in sh.ttbs().iter().enumerate() {
+            let (t0, t1) = (t.ttb0.load(Ordering::Relaxed), t.ttb1.load(Ordering::Relaxed));
+            if t0 != 0 || t1 != 0 {
+                pr_err!("G15 forensics: GPTBAT[{}] ttb0={:#018x} ttb1={:#018x}\n", i, t0, t1);
+            }
+        }
+    }
+
     /// Multi-process diagnostic (`g15_fault_walk`, read-only): walk slot
     /// `slot`'s G15 page table for `va` from its TTBAT root (bank by VA bit
     /// 42), reading each level's entry through the kernel's own mapping of
@@ -3768,7 +4098,11 @@ impl Uat {
                 core::mem::drop(uat_inner);
 
                 // Make sure all TLB entries from the previous owner of this ASID are gone
-                mem::tlbi_asid(idx as u8);
+                if *module_parameters::g15_bind_flush.value() & 1 != 0 {
+                    mem::tlbi_all();
+                } else {
+                    mem::tlbi_asid(idx as u8);
+                }
                 mem::sync();
 
                 if self.cfg.gpu_gen == hw::GpuGen::G15 {
@@ -3778,6 +4112,10 @@ impl Uat {
                 }
             }
 
+            if *module_parameters::g15_bind_flush.value() & 2 != 0 {
+                mem::tlbi_all();
+                mem::sync();
+            }
             binding.bind_token = Some(slot.token());
             binding.binding = Some(slot);
         }

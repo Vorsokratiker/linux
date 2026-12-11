@@ -1016,6 +1016,11 @@ impl Drop for G15RenderVaWindow {
 }
 
 impl G15RenderVaWindow {
+    /// The window's VA range.
+    pub(crate) fn va_range(&self) -> Range<u64> {
+        self.range.clone()
+    }
+
     /// Create the window heap from a resolved profile window.
     pub(crate) fn new(
         dev: &AsahiDevice,
@@ -1052,6 +1057,11 @@ impl G15RenderVaWindow {
             range: w.start..w.end,
             class: w.class,
         })
+    }
+
+    /// Bytes of the window heap's allocations not yet released.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.heap.lock().allocated_bytes()
     }
 
     /// Window GPUVA range.
