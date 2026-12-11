@@ -5,6 +5,7 @@
 #include <linux/completion.h>
 #include <linux/phy/phy.h>
 #include <linux/delay.h>
+#include <linux/of.h>
 
 #include "afk.h"
 #include "dcp.h"
@@ -240,7 +241,15 @@ static int dptxport_call_get_max_link_rate(struct apple_epic_service *service,
 		return -EINVAL;
 
 	reply->retcode = cpu_to_le32(0);
-	reply->link_rate = cpu_to_le32(LINK_RATE_HBR3);
+	/*
+	 * The t8122 (M3) ATC PHY only has a known HBR2 setup sequence
+	 * (atcphy_dp_configure_t8122); offering HBR3 makes DCP train at HBR3
+	 * with HBR3-capable sinks and the link setup then fails.
+	 */
+	if (of_machine_is_compatible("apple,t8122"))
+		reply->link_rate = cpu_to_le32(LINK_RATE_HBR2);
+	else
+		reply->link_rate = cpu_to_le32(LINK_RATE_HBR3);
 
 	return 0;
 }
