@@ -1571,23 +1571,31 @@ impl File {
             return Err(EINVAL);
         }
 
-        // TODO: Do this on device-init for perf.
+        // CNTPCT_EL0 counts at CNTFRQ_EL0, which is not always the GPU's
+        // base clock: 24 MHz on M1/M2, but 1 GHz on M3 (t8122), where using
+        // base_clock_hz made every timestamp 41.67 times too large.
         let gpu = &device.gpu;
-        let frequency_hz = gpu.get_cfg().base_clock_hz as u64;
+        let raw: u64;
+        let cntfrq: u64;
+
+        // SAFETY: Assembly only loads the timer and its frequency
+        unsafe {
+            core::arch::asm!(
+                "mrs {x}, CNTPCT_EL0",
+                "mrs {f}, CNTFRQ_EL0",
+                x = out(reg) raw,
+                f = out(reg) cntfrq,
+            );
+        }
+
+        let frequency_hz = match cntfrq & 0xffff_ffff {
+            0 => gpu.get_cfg().base_clock_hz as u64,
+            f => f,
+        };
         let ts_gcd = gcd(frequency_hz, NSEC_PER_SEC as u64);
 
         let num = (NSEC_PER_SEC as u64) / ts_gcd;
         let den = frequency_hz / ts_gcd;
-
-        let raw: u64;
-
-        // SAFETY: Assembly only loads the timer
-        unsafe {
-            core::arch::asm!(
-                "mrs {x}, CNTPCT_EL0",
-                x = out(reg) raw
-            );
-        }
 
         data.gpu_timestamp = (raw * num) / den;
 
