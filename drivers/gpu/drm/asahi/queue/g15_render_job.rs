@@ -254,6 +254,15 @@ pub(crate) struct G15VmRenderWindows {
     /// Backing heap of this VM's render UMA pool
     /// (`mmu::G15_GART_RANGE5_RENDER_UMA`), created on first use.
     render_uma: Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+    /// Row 8: this VM's compute UMA pool backing heap and compute heaps
+    /// (code, data), see `mmu::G15_GART_RANGE5_COMPUTE_POOL`. Created with
+    /// the VM.
+    compute_pool: Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+    compute_lists: Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+    compute: (
+        Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+        Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+    ),
 }
 
 impl G15VmRenderWindows {
@@ -264,7 +273,61 @@ impl G15VmRenderWindows {
             windows: KVec::new(),
             profiles: KVec::new(),
             render_uma: None,
+            compute_pool: None,
+            compute_lists: None,
+            compute: (None, None),
         }
+    }
+
+    /// Row 8: create this VM's compute heaps, in the classes the compute job
+    /// used before (code: the range-5 code arena's RO class; data: the PPL308
+    /// arena's RW class), so only the addresses change.
+    pub(crate) fn init_compute_heaps(&mut self, dev: &AsahiDevice, vm: &mmu::Vm) -> Result {
+        let heap = |range: Range<u64>, prot: mmu::Prot, name: &str| -> Result<Arc<Mutex<crate::alloc::DefaultAllocator>>> {
+            Arc::pin_init(
+                new_mutex!(crate::alloc::DefaultAllocator::new(
+                    dev,
+                    vm,
+                    range,
+                    crate::buffer::PAGE_SIZE,
+                    prot,
+                    64 * 1024,
+                    true,
+                    fmt!("G15 compute {}", name),
+                    false,
+                )?),
+                GFP_KERNEL,
+            )
+        };
+        self.compute_pool =
+            Some(heap(mmu::G15_GART_RANGE5_COMPUTE_POOL, mmu::PROT_GPU_SHARED_RW, "pool")?);
+        self.compute_lists =
+            Some(heap(mmu::G15_GART_RANGE5_COMPUTE_LISTS, mmu::PROT_G15_RANGE5_CODE, "lists")?);
+        self.compute = (
+            Some(heap(mmu::G15_GART_RANGE5_COMPUTE_CODE, mmu::PROT_GPU_SHARED_RO, "code")?),
+            Some(heap(mmu::G15_GART_RANGE5_COMPUTE_DATA, mmu::PROT_GPU_SHARED_RW, "data")?),
+        );
+        Ok(())
+    }
+
+    /// Row 8: this VM's compute UMA pool backing heap.
+    pub(crate) fn compute_pool_heap(&self) -> Option<Arc<Mutex<crate::alloc::DefaultAllocator>>> {
+        self.compute_pool.clone()
+    }
+
+    /// Row 8: this VM's heap for the compute pool's page lists.
+    pub(crate) fn compute_lists_heap(&self) -> Option<Arc<Mutex<crate::alloc::DefaultAllocator>>> {
+        self.compute_lists.clone()
+    }
+
+    /// Row 8: this VM's compute heaps (code, data).
+    pub(crate) fn compute_heaps(
+        &self,
+    ) -> (
+        Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+        Option<Arc<Mutex<crate::alloc::DefaultAllocator>>>,
+    ) {
+        (self.compute.0.clone(), self.compute.1.clone())
     }
 
     /// Release what the VM's earlier renders freed in its windows and render

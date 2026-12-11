@@ -1058,7 +1058,24 @@ impl super::QueueInner::ver {
             profile.validate()?;
             let container = self._g15_uma_shared_pools.as_ref().ok_or(EINVAL)?;
             let range5_cached = self._g15_range5_cached.as_ref().ok_or(EINVAL)?;
-            let range5_backing = self._g15_range5_prime_ppl308.as_ref().ok_or(EINVAL)?;
+            // Row 8: the compute pool's backing comes from the VM's own
+            // compute pool heap, clear of the render fixed sections.
+            let compute_pool_heap = self
+                .g15_render_windows
+                .as_ref()
+                .and_then(|w| w.lock().compute_pool_heap());
+            let compute_lists_heap = self
+                .g15_render_windows
+                .as_ref()
+                .and_then(|w| w.lock().compute_lists_heap());
+            let compute_lists = match compute_lists_heap.as_ref() {
+                Some(h) => h,
+                None => range5_cached,
+            };
+            let range5_backing = match compute_pool_heap.as_ref() {
+                Some(h) => h,
+                None => self._g15_range5_prime_ppl308.as_ref().ok_or(EINVAL)?,
+            };
             let range5_uncached = self._g15_range5_uncached.as_ref().ok_or(EINVAL)?;
             let bank1 = self._g15_shared_bank1.as_ref().ok_or(EINVAL)?.clone();
             let mapping_notifier = self
@@ -1077,7 +1094,7 @@ impl super::QueueInner::ver {
             let pool = match profile.uma {
                 G15PipeUmaSource::SharedComputePool => Some(gpu.g15_select_or_create_compute_pool(
                     container,
-                    range5_cached,
+                    compute_lists,
                     range5_backing,
                     bank1.clone(),
                     mapping_notifier.clone(),

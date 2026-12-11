@@ -114,8 +114,18 @@ impl super::QueueInner::ver {
         }
 
         // R30 submits the known native shader as the first and only job.
+        // Row 8: ordinary (Mesa) jobs use the VM's own compute heaps, clear of
+        // the render path's fixed sections; the probes keep their arenas.
+        #[ver(G == G15)]
+        let g15_compute_heaps = match (g15_ordinary, self.g15_render_windows.as_ref()) {
+            (true, Some(w)) => w.lock().compute_heaps(),
+            _ => (None, None),
+        };
         #[ver(G == G15)]
         let (g15_code_alloc, g15_ppl308_alloc) = match g15_probe_ordinal {
+            Some(0) if g15_compute_heaps.0.is_some() && g15_compute_heaps.1.is_some() => {
+                (&g15_compute_heaps.0, &g15_compute_heaps.1)
+            }
             Some(0) => (&self._g15_range5_code, &self._g15_range5_ppl308),
             _ => return Err(EINVAL),
         };
