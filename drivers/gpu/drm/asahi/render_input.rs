@@ -321,7 +321,14 @@ pub(crate) fn plain_command(payload: &[u8]) -> Result<(u64, KBox<G15UserRegField
     regs.depth_base = le(&cmd[core::mem::offset_of!(R, depth)..][..8]);
     regs.stencil_base = stencil_base;
     let zs = regs.depth_base != 0 || regs.stencil_base != 0;
-    if regs.depth_base & 0x7f != 0 || regs.stencil_base & 0x7f != 0 || zs != (regs.isp_zls_pixels != 0) {
+    // ISP_ZLS_PIXELS holds width - 1 and height - 1, so it is 0 for a 1x1
+    // render with a depth or stencil buffer (plan row 5).
+    let zls_pixels_ok = if zs {
+        regs.isp_zls_pixels != 0 || (regs.width_px == 1 && regs.height_px == 1)
+    } else {
+        regs.isp_zls_pixels == 0
+    };
+    if regs.depth_base & 0x7f != 0 || regs.stencil_base & 0x7f != 0 || !zls_pixels_ok {
         return Err(EINVAL);
     }
     // ZLS control: S load (bit 14) / store (bit 18) and S compression
