@@ -1337,7 +1337,11 @@ impl Drop for G15RenderPoolRef {
         };
         let (dev, clear) = (&self.dev, self.clear);
         match retired.clear_uma_descriptor(|id| clear(dev, id)) {
-            Ok(_) => core::mem::drop(retired),
+            // Row 15: after overlapped renders the GPU writes the pool's
+            // last returned pages back into its page list only when the
+            // next pool runs; keep the pool mapped until the reap (macOS
+            // also frees a dead client's memory 1-3 s late).
+            Ok(_) => super::g15_render_job::g15_defer_retired_uma_pool(dev, retired),
             Err(err) => {
                 pr_err!(
                     "G15 render UMA pool {}: descriptor clear failed: {:?}; retaining the pool\n",
@@ -1734,6 +1738,10 @@ impl G15RenderChannel::ver {
             uma_epoch,
             ..
         } = armed;
+        // Row 15: with renders in flight another pass may already hold the
+        // written value; a skipped value is harmless (the next publication
+        // writes max(mirror, current) + 1), a value going back is not.
+        let uma_epoch = uma_epoch.filter(|_| !super::g15_overlap_enabled());
         if let (Some((previous, written)), G15RenderUma::Shared(pool)) = (uma_epoch, &self.uma) {
             if let Err(err) = pool.with_pool(|uma_pool| {
                 uma_pool.rollback_coherency_epoch(previous, written);
