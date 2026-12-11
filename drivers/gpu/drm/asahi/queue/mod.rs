@@ -3422,11 +3422,12 @@ impl Queue::ver {
     }
 
     /// Bridge depth: the D32F image at `depth.base` (GPU tiling, 64x64
-    /// pixels per 16 KiB page, as Mesa lays out a single-level depth buffer
-    /// at least 64 pixels on each side; D16 128x64 per page, at least 128
-    /// wide) must lie inside one of the command's
-    /// attachments, which `g15_check_attachments` checked against the VM.
-    /// Smaller targets use another layout and are ENODEV.
+    /// pixels per 16 KiB page; D16 128x64 per page), counted in whole pages,
+    /// must lie inside one of the command's attachments, which
+    /// `g15_check_attachments` checked against the VM. A target under one
+    /// page per side is allowed (plan row 5): Mesa pads its buffer to hold
+    /// whole pages, so the store stays inside it whatever layout the depth
+    /// unit uses for that size.
     // G15-only; the other generations compile it without a caller.
     #[allow(dead_code)]
     fn g15_check_depth(regs: &crate::render_input::G15UserRegFields, attachments: &[u8]) -> Result {
@@ -3438,8 +3439,8 @@ impl Queue::ver {
             2 => 128,
             _ => return Err(ENODEV),
         };
-        if w < page_w || h < 64 {
-            return Err(ENODEV);
+        if w == 0 || h == 0 {
+            return Err(EINVAL);
         }
         let bytes = w.div_ceil(page_w) * h.div_ceil(64) * 0x4000;
         let end = regs.depth_base.checked_add(bytes).ok_or(EINVAL)?;
@@ -3454,13 +3455,13 @@ impl Queue::ver {
     }
 
     /// Bridge stencil: the S8 image at `stencil.base` (GPU tiling, 128x128
-    /// pixels per 16 KiB page, sides at least 128 so Mesa uses that layout)
-    /// must lie inside one of the command's attachments.
+    /// pixels per 16 KiB page), counted in whole pages, must lie inside one
+    /// of the command's attachments; smaller targets as for depth.
     #[allow(dead_code)]
     fn g15_check_stencil(regs: &crate::render_input::G15UserRegFields, attachments: &[u8]) -> Result {
         let (w, h) = (u64::from(regs.width_px), u64::from(regs.height_px));
-        if w < 128 || h < 128 {
-            return Err(ENODEV);
+        if w == 0 || h == 0 {
+            return Err(EINVAL);
         }
         let bytes = w.div_ceil(128) * h.div_ceil(128) * 0x4000;
         let end = regs.stencil_base.checked_add(bytes).ok_or(EINVAL)?;
