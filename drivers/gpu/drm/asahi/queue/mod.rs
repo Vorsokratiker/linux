@@ -1391,6 +1391,10 @@ impl G15StockEmptyWorkQueuePayload::ver {
 #[versions(AGX)]
 impl Drop for G15StockEmptyWorkQueuePayload::ver {
     fn drop(&mut self) {
+        // F2 on the compute channel: the firmware retires the finished event
+        // control after the callback; the next compute submission waits
+        // g15_reseed_min_age_us from here before reseeding a state.
+        g15_render_job::G15_T_LAST_FIN.store(g15_render_job::g15_now_ns(), Ordering::Release);
         let mut slot = self.channel.lock();
         let Some(channel) = (&mut *slot).as_mut() else {
             if let Some(finalized) = self.finalized.take() {
@@ -1607,6 +1611,7 @@ impl G15StockEmptyAssetGuards::ver {
         state_sequence: u32,
         priority: u32,
     ) -> Result<G15ArmedUnpublishedStockEmptyPrepare::ver> {
+        g15_render_job::g15_wait_retire_age();
         let (arm, event_index, sku_index) = self.pipe.bind_phase1(&mut owners.core, fence)?;
 
         match owners.prepare_unpublished_phase1(
