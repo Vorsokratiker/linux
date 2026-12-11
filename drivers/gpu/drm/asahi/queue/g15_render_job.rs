@@ -631,7 +631,7 @@ pub(crate) static G15_T_SUBMIT_IN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static G15_RETIRE_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// CLOCK_MONOTONIC ns of the latest render job's finish (`g15_min_gap_us`).
-static G15_T_LAST_FIN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static G15_T_LAST_FIN: AtomicU64 = AtomicU64::new(0);
 
 /// The ARM system counter (CNTVCT_EL0, 24 MHz), the clock of the firmware's
 /// completion stamps.
@@ -698,7 +698,7 @@ fn g15_sleep_until(ready_ns: u64) {
 /// after the callback, and seeding the channel's next state inside that
 /// window hangs the next job; no completion field that holds across
 /// workloads is known yet (research/g15-ship-goal.md, F3).
-fn g15_wait_retire_age() {
+pub(crate) fn g15_wait_retire_age() {
     let age = u64::from((*module_parameters::g15_reseed_min_age_us.value()).min(10_000)) * 1000;
     if age == 0 {
         return;
