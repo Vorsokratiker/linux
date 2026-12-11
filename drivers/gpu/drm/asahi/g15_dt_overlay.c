@@ -22,6 +22,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/err.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/mm.h>
@@ -32,6 +33,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
+#include <linux/slab.h>
 
 #include "g15_j613_overlay.h"
 #include "g15_j613_pmp_overlay.h"
@@ -492,11 +494,89 @@ static int g15_check_regions(void)
 	return ret;
 }
 
+/*
+ * The overlay's UAT regions are those of a 16 GB J613. A patched m1n1
+ * passes the regions iBoot placed for this machine in /chosen
+ * (asahi,gpu-uat-*: <base size> as 64-bit cells, from Apple's device tree);
+ * use them so one kernel works on every RAM size. The built-in reg values
+ * each occur exactly once in the overlay blob, so they are replaced in a
+ * copy. Sizes must match the built-in ones (they do not depend on RAM
+ * size); anything unexpected keeps the built-in values.
+ */
+static const struct {
+	const char *chosen;
+	u64 base, size;
+} g15_uat_regions[] = {
+	{ "asahi,gpu-uat-handoff",    0x103fff70000ULL, 0x4000 },
+	{ "asahi,gpu-uat-shared-l2",  0x103fff74000ULL, 0x4000 },
+	{ "asahi,gpu-uat-pagetables", 0x103fff78000ULL, 0x40000 },
+	{ "asahi,gpu-uat-ttbs",       0x103fffb8000ULL, 0x4000 },
+};
+
+static u8 *g15_overlay_for_this_ram(void)
+{
+	struct device_node *chosen = of_find_node_by_path("/chosen");
+	u8 *blob;
+	int i, from_boot = 0;
+
+	blob = kmemdup(g15_overlay, sizeof(g15_overlay), GFP_KERNEL);
+	if (!blob) {
+		of_node_put(chosen);
+		return NULL;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(g15_uat_regions); i++) {
+		__be64 want[2], got[2];
+		u64 cells[2];
+		u8 *hit = NULL, *p;
+
+		if (!chosen || of_property_read_u64_array(chosen, g15_uat_regions[i].chosen,
+							  cells, 2))
+			continue;
+		if (cells[1] != g15_uat_regions[i].size || cells[0] < 0x10000000000ULL) {
+			pr_warn("g15_dt_overlay: %s = %#llx + %#llx unexpected; using built-in\n",
+				g15_uat_regions[i].chosen, cells[0], cells[1]);
+			continue;
+		}
+		want[0] = cpu_to_be64(g15_uat_regions[i].base);
+		want[1] = cpu_to_be64(g15_uat_regions[i].size);
+		got[0] = cpu_to_be64(cells[0]);
+		got[1] = cpu_to_be64(cells[1]);
+		for (p = blob; p + sizeof(want) <= blob + sizeof(g15_overlay); p++) {
+			if (memcmp(p, want, sizeof(want)))
+				continue;
+			if (hit) {
+				hit = ERR_PTR(-EEXIST);
+				break;
+			}
+			hit = p;
+		}
+		if (IS_ERR_OR_NULL(hit)) {
+			pr_warn("g15_dt_overlay: %s not found once in overlay; using built-in\n",
+				g15_uat_regions[i].chosen);
+			continue;
+		}
+		memcpy(hit, got, sizeof(got));
+		from_boot++;
+	}
+	of_node_put(chosen);
+
+	if (from_boot == ARRAY_SIZE(g15_uat_regions))
+		pr_info("g15_dt_overlay: GPU memory regions from the boot loader\n");
+	else if (!from_boot)
+		pr_info("g15_dt_overlay: boot loader passed no GPU memory regions; using the 16 GB values\n");
+	else
+		pr_warn("g15_dt_overlay: only %d of %zu GPU memory regions from the boot loader\n",
+			from_boot, ARRAY_SIZE(g15_uat_regions));
+	return blob;
+}
+
 static int __init g15_dt_overlay_init(void)
 {
 	struct device_node *gfx, *aic, *gpu, *other;
 	struct platform_device *pdev;
 	const char *label;
+	u8 *overlay;
 	int ovcs_id = 0;
 	int ret;
 
@@ -543,7 +623,10 @@ static int __init g15_dt_overlay_init(void)
 	}
 	gfx->phandle = G15_GFX_PHANDLE;
 
-	ret = of_overlay_fdt_apply(g15_overlay, sizeof(g15_overlay), &ovcs_id, NULL);
+	overlay = g15_overlay_for_this_ram();
+	ret = overlay ? of_overlay_fdt_apply(overlay, sizeof(g15_overlay), &ovcs_id, NULL)
+		      : -ENOMEM;
+	kfree(overlay);
 	if (!ret)
 		ret = g15_check_regions();
 	if (ret) {
