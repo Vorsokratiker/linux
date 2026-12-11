@@ -271,14 +271,26 @@ const _: [(); fw::compute::G15_SKU_BACKING_BYTES] = [();
         - 1)
         & !mmu::UAT_PGMSK];
 
+/// One command-buffer stamp alone in a 64-byte cache line.
+///
+/// F2: macOS packs the 36 stamps four bytes apart, but the CPU maps them
+/// write-back cached, so reseeding stamp n+1 could write a stale copy of
+/// stamp n back over the firmware's late write to it (false sharing). Each
+/// control points at its own stamp, so the stride is the driver's choice.
+#[derive(Debug, Default)]
+#[repr(C, align(64))]
+pub(super) struct G15LineStamp(Stamp);
+
+const _: [(); 64] = [(); core::mem::size_of::<G15LineStamp>()];
+
 /// Command-buffer stamps and event-control blocks for one channel.
 ///
 /// E092 proves two page-based mappings with logical data at page offset zero:
-/// 36 four-byte stamps in normal range 7 and 36 0xc0-byte controls in range 8.
+/// 36 four-byte stamps (one per 64-byte line, F2) in normal range 7 and 36 0xc0-byte controls in range 8.
 /// E094 seeds a selected state only after its prior event has retired.
 #[allow(dead_code)]
 pub(super) struct G15EventControlBacking {
-    _stamps: alloc::G15SharedGpuArray<Stamp>,
+    _stamps: alloc::G15SharedGpuArray<G15LineStamp>,
     _controls: alloc::G15SharedGpuArray<fw::event::raw::G15EventControlBlock>,
     _selector: fw::event::G15EventControlSelector,
     effective_record_count: u32,
@@ -304,7 +316,7 @@ impl G15EventControlBacking {
             true,
             Some(mapping_notifier.clone()),
         );
-        let stamps = stamp_alloc.array_empty_shared_data::<Stamp>(
+        let stamps = stamp_alloc.array_empty_shared_data::<G15LineStamp>(
             fw::event::G15_EVENT_CONTROL_STATE_COUNT,
         )?;
         crate::debug::g15_stage(format_args!(
@@ -352,6 +364,7 @@ impl G15EventControlBacking {
         &mut self,
         index: usize,
         state_sequence: u32,
+        count: u32,
     ) -> Result {
         if index >= fw::event::G15_EVENT_CONTROL_STATE_COUNT {
             return Err(EINVAL);
@@ -383,7 +396,7 @@ impl G15EventControlBacking {
         }
         // Exact 23J220 rotation boundary: clear the selected 0xc0 control and
         // matching four-byte stamp, then restore the per-state fields.
-        self._stamps[index].0.store(0, Ordering::Relaxed);
+        self._stamps[index].0 .0.store(0, Ordering::Relaxed);
         let stamp_fwva: u64 = self._stamps.weak_item_pointer(index).into();
         self._controls[index] = Default::default();
         self._controls[index].stamp_fwva = U64(stamp_fwva);
@@ -400,6 +413,18 @@ impl G15EventControlBacking {
             let control = &self._controls[index] as *const _ as usize;
             super::g15_resources::g15_clean_only_to_poc(stamp, 4);
             super::g15_resources::g15_clean_only_to_poc(control, 0xc0);
+        }
+
+        // F2 (`g15_evctl_count`): macOS, after filling the control, raises the
+        // stamp once per command it queues on this state (read, add 1, write)
+        // before the kick; the firmware then counts the control's +0x0c up to
+        // it. Each Linux command has its own state, so the count is 1. Pushed
+        // to the point of coherency: the stamp has its own line (G15LineStamp).
+        if count != 0 {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            self._stamps[index].0 .0.store(count, Ordering::Release);
+            let stamp = &self._stamps[index] as *const _ as usize;
+            super::g15_resources::g15_clean_only_to_poc(stamp, 4);
         }
 
         Ok(())
@@ -732,6 +757,7 @@ impl G15PipeChannelOwners {
         event_index: usize,
         state_sequence: u32,
         sku_index: usize,
+        count: u32,
     ) -> Result<(u64, u64, G15PipeSkuSlot)> {
         let channel_state_fwva = self.channel_resources.channel_state_fwva();
         if channel_state_fwva == 0 {
@@ -739,7 +765,7 @@ impl G15PipeChannelOwners {
         }
 
         self.event_control
-            .seed_selected_after_event_finish(event_index, state_sequence)?;
+            .seed_selected_after_event_finish(event_index, state_sequence, count)?;
         let event_control_fwva = self.event_control.control_fwva(event_index)?;
         let sku = self.sku.reserve_retired_slot(sku_index)?;
         if event_control_fwva == 0 || sku.fwva() == 0 {
@@ -1572,7 +1598,23 @@ impl G15RenderChannel::ver {
         sku_index: usize,
     ) -> Result<(G15RenderLeases, G15PipeSkuSlot, Option<u32>)> {
         let (channel_state_fwva, evctl_fwva, sku) =
-            owners.select_event_and_sku(event_index, state_sequence, sku_index)?;
+            owners.select_event_and_sku(
+                event_index,
+                state_sequence,
+                sku_index,
+                // F2 (`g15_evctl_count` bit 1): the pair's TA +0x14 and 3D
+                // +0x20 both name the 3D lease's state (see the render job),
+                // so it counts two commands, as macOS raises its shared state
+                // to 2; the TA lease's state is used by no command.
+                match profile.pipe {
+                    crate::fw::channels::PipeType::Fragment
+                        if *crate::module_parameters::g15_evctl_count.value() & 2 != 0 =>
+                    {
+                        2
+                    }
+                    _ => 0,
+                },
+            )?;
         // Read everything that can fail before the UMA reference is taken, so
         // no error below this point has a reference to release.
         let evctl_stamp_fwva = owners.evctl_stamp_fwva(event_index)?;

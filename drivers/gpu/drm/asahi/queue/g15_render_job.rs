@@ -699,7 +699,13 @@ fn g15_sleep_until(ready_ns: u64) {
 /// window hangs the next job; no completion field that holds across
 /// workloads is known yet (research/g15-ship-goal.md, F3).
 pub(crate) fn g15_wait_retire_age() {
-    let age = u64::from((*module_parameters::g15_reseed_min_age_us.value()).min(10_000)) * 1000;
+    g15_wait_retire_age_us(*module_parameters::g15_reseed_min_age_us.value());
+}
+
+/// `g15_wait_retire_age` with an explicit age (compute has its own,
+/// `g15_compute_reseed_min_age_us`).
+pub(crate) fn g15_wait_retire_age_us(age_us: u32) {
+    let age = u64::from(age_us.min(10_000)) * 1000;
     if age == 0 {
         return;
     }
