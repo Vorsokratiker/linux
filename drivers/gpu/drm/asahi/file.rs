@@ -696,6 +696,10 @@ impl File {
         } else {
             None
         };
+        // Row 8: the VM's compute heaps, clear of the render fixed sections.
+        if let Some(w) = g15_render_windows.as_ref() {
+            w.lock().init_compute_heaps(device, &vm)?;
+        }
 
         let mut dummy_obj = gem::new_kernel_object(device, 0x4000)?;
         dummy_obj.vmap()?.memset(0);

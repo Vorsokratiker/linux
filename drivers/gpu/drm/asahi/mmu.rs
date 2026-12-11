@@ -237,7 +237,32 @@ pub(crate) const G15_GART_RANGE5_RENDER_UMA: Range<u64> =
 /// bound at 0x101_0001_0100 faulted in UL1C at 0x100_0001_0100. So the window
 /// is the rest of that first 4 GiB above every kernel range-5 arena (as R11
 /// keeps the kernel's execution-facing arenas below 0x101_0000_0000).
+/// Row 8: per-VM heaps of ordinary (Mesa) compute, clear of every fixed
+/// render user section. In the range-5 arenas they used before, compute
+/// objects landed under those sections (BgCode 0x100_001e_8000..0x100_005e_8000,
+/// AuxDataRw/AuxCode 0x100_0060_0000..0x100_0084_8000, ...), so a render
+/// submitted while they lived failed with EBUSY:
+/// - the shared compute UMA pool backing (10 x 4 MiB, once per client; was
+///   in the prime PPL308 arena),
+/// - that pool's page list, one 4 MiB object (cached class; was in the 8 MiB
+///   range-5 cached arena, where the render pool's 4 MiB list then failed
+///   with ENOSPC); its heap needs headroom like the pool's,
+/// - each job's statics, CDM root and body blob (code class; was range-5
+///   code) and its preempt buffer, result, args and entry (data class; was
+///   PPL308). About 64 KiB of each per job: 5 MiB hold ~80 jobs in flight.
+/// The pool heap has headroom: 40 MiB exactly failed its tenth block (ENOSPC).
+pub(crate) const G15_GART_RANGE5_COMPUTE_POOL: Range<u64> =
+    G15_GART_RANGE5_RENDER_UMA.end..0x100_0ee0_0000;
+pub(crate) const G15_GART_RANGE5_COMPUTE_LISTS: Range<u64> =
+    G15_GART_RANGE5_COMPUTE_POOL.end..0x100_0f60_0000;
+pub(crate) const G15_GART_RANGE5_COMPUTE_CODE: Range<u64> =
+    G15_GART_RANGE5_COMPUTE_LISTS.end..0x100_0fb0_0000;
+pub(crate) const G15_GART_RANGE5_COMPUTE_DATA: Range<u64> =
+    G15_GART_RANGE5_COMPUTE_CODE.end..0x100_1000_0000;
+const _: [(); 1] = [(); (G15_GART_RANGE5_COMPUTE_POOL.end - G15_GART_RANGE5_COMPUTE_POOL.start >= 10 * 0x40_0000) as usize];
+
 pub(crate) const G15_USC_USER_WINDOW: Range<u64> = 0x100_1000_0000..0x101_0000_0000;
+const _: [(); 1] = [(); (G15_USC_USER_WINDOW.start >= G15_GART_RANGE5_COMPUTE_DATA.end) as usize];
 const _: [(); 1] = [(); (G15_USC_USER_WINDOW.start >= G15_GART_RANGE5_RENDER_UMA.end) as usize];
 const _: [(); 1] = [(); (G15_USC_USER_WINDOW.end <= G15_GART_RANGE5.end) as usize];
 const _: [(); 5] = [(); g15_apple_gart_range(G15_GART_RANGE5_RENDER_UMA.end - 1) as usize];
