@@ -53,7 +53,7 @@
 //! gets a g15_trace line.
 
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel::drm::sched::Job;
 use kernel::prelude::*;
@@ -1636,9 +1636,9 @@ pub(super) type G15RenderChannels =
 // G15-only; the other generations compile it without a caller.
 #[allow(dead_code)]
 pub(super) struct G15PreparedRender {
-    /// The parsed kernel profile of the user input. Boxed: it is ~3 KiB and
-    /// would otherwise sit in every submit frame down to the allocators.
-    pub(super) profile: KBox<G15KernelProfile>,
+    /// The parsed kernel profile of the user input, shared with the queue's
+    /// profile cache (row 19).
+    pub(super) profile: Arc<G15CachedProfile>,
     pub(super) channels: G15RenderChannels::ver,
     /// Fixed-VA sections, already mapped: (section index, resource).
     pub(super) fixed: KVec<(usize, G15Resource)>,
@@ -1703,6 +1703,26 @@ fn arc_mutex<T>(
     Arc::pin_init(Mutex::new(t, name, key), GFP_KERNEL)
 }
 
+/// Row 19: a parsed kernel profile and the bytes it came from. A queue keeps
+/// its last one and reuses it while the submitted bytes are unchanged:
+/// parsing and validating the ~3 KiB profile took about 40 us of CPU per
+/// render, a quarter of a small render's submit (glmark2 `clear`).
+pub(crate) struct G15CachedProfile {
+    blob: KVec<u8>,
+    /// Whether TA 0x1c880 was relocated to a user VDM stream (I09 R1).
+    vdm: bool,
+    /// Boxed: it is ~3 KiB and would otherwise sit in every submit frame
+    /// down to the allocators.
+    pub(super) profile: KBox<G15KernelProfile>,
+    /// The rendered profile passed `G15RenderProfile::validate` outside a
+    /// dry run and without the trial switch. Validation reads nothing but
+    /// the profile, so it need not run again for the same profile.
+    validated: AtomicBool,
+}
+
+/// The cache slot a queue owns (`Queue::g15_profile_cache`).
+pub(crate) type G15ProfileCache = Arc<Mutex<Option<Arc<G15CachedProfile>>>>;
+
 /// Parse `blob` straight into a heap profile, never a by-value one: the
 /// profile is ~3 KiB.
 #[inline(never)]
@@ -1738,7 +1758,8 @@ impl super::Queue::ver {
         #[ver(G == G15)]
         {
         g15_stage_begin();
-        let mut profile = parse_kernel_profile(user.profile_blob())?;
+        let cached = self.g15_cached_profile(user)?;
+        let profile: &G15KernelProfile = &cached.profile;
         g15_stage(format_args!(
             "prepare: profile parsed (evidence_only={})",
             profile.evidence_only()
@@ -1780,8 +1801,9 @@ impl super::Queue::ver {
         // I09 R1 (HYBRID): check the user VDM stream before anything is
         // allocated, then let TA 0x1c880 relocate to it.
         if let Some(vdm) = user.user_vdm() {
-            self.g15_check_user_vdm(&profile, vdm)?;
-            profile.relocate_ta_vdm_base(G15_RENDER_CONTEXT.start)?;
+            // The relocation was applied when the profile was parsed
+            // (`g15_cached_profile`); the check reads only the VA windows.
+            self.g15_check_user_vdm(profile, vdm)?;
             g15_stage(format_args!(
                 "prepare: user VDM stream {:#x} checked, TA 0x1c880 = offset {:#x}",
                 vdm,
@@ -1798,13 +1820,13 @@ impl super::Queue::ver {
         }
         // I09 R5: the user render target, checked as early.
         if let Some(rt) = user.user_rt() {
-            self.g15_check_user_rt(&profile, rt.base, rt.size)?;
+            self.g15_check_user_rt(profile, rt.base, rt.size)?;
             g15_stage(format_args!(
                 "prepare: user render target {:#x} ({:#x} bytes) checked",
                 rt.base, rt.size
             ))?;
         }
-        let kp = &profile;
+        let kp = profile;
         let mut fixed = KVec::new();
         let mut persistent = None;
         let persist = user.sections_zeroed()
@@ -1916,12 +1938,45 @@ impl super::Queue::ver {
         )?;
         g15_stage(format_args!("prepare: 3D channel ensured; prepare done"))?;
         Ok(G15PreparedRender::ver {
-            profile,
+            profile: cached.clone(),
             channels: [ta, frag],
             fixed,
             persistent,
         })
         }
+    }
+
+    /// Row 19: this queue's parsed profile for `user`, from the cache when
+    /// the profile bytes (and the user-VDM relocation) match the last one.
+    fn g15_cached_profile(&self, user: &G15UserRender) -> Result<Arc<G15CachedProfile>> {
+        let blob = user.profile_blob();
+        let vdm = user.user_vdm().is_some();
+        let use_cache = *module_parameters::g15_profile_cache.value() != 0;
+        let mut slot = self.inner.g15_profile_cache.lock();
+        if use_cache {
+            if let Some(c) = slot.as_ref() {
+                if c.vdm == vdm && c.blob[..] == blob[..] {
+                    return Ok(c.clone());
+                }
+            }
+        }
+        let mut profile = parse_kernel_profile(blob)?;
+        if vdm {
+            profile.relocate_ta_vdm_base(G15_RENDER_CONTEXT.start)?;
+        }
+        let mut copy = KVec::with_capacity(blob.len(), GFP_KERNEL)?;
+        copy.extend_from_slice(blob, GFP_KERNEL)?;
+        let c = Arc::new(
+            G15CachedProfile {
+                blob: copy,
+                vdm,
+                profile,
+                validated: AtomicBool::new(false),
+            },
+            GFP_KERNEL,
+        )?;
+        *slot = if use_cache { Some(c.clone()) } else { None };
+        Ok(c)
     }
 
     /// I09 R1 (HYBRID render): `[base, base + G15_HYBRID_VDM_SPAN)` must be
@@ -2038,18 +2093,29 @@ impl super::QueueInner::ver {
                 fixed,
                 persistent,
             } = prepared;
-            let kp: &G15KernelProfile = &kernel_profile;
+            let kp: &G15KernelProfile = &kernel_profile.profile;
             // One read of each switch for the whole submit: they decide both
             // the evidence-only/TRIAL bypass and the publication decision
             // below, so neither can change mid-submit.
             let dry_run = *module_parameters::g15_render_dry_run.value() != 0;
             let trial_enabled = *module_parameters::g15_render_trial.value() != 0;
-            let profile = render_profile(kp, dry_run, trial_enabled)?;
+            let mut profile = render_profile(kp, dry_run, trial_enabled)?;
             if let Some(b) = kp.trial_binding() {
                 // `b` is a core::fmt::Display (render_profile.rs is host-built).
                 dev_info!(self.dev.as_ref(), "G15 render TRIAL {}\n", format_args!("{}", b));
             }
-            profile.validate()?;
+            // Row 19: a cached profile is validated once (outside dry runs and
+            // the trial switch, whose views differ).
+            let plain = !dry_run && !trial_enabled;
+            if !(plain && kernel_profile.validated.load(Ordering::Acquire)) {
+                profile.validate()?;
+                if plain {
+                    kernel_profile.validated.store(true, Ordering::Release);
+                }
+            }
+            // The TA, 3D and pair builders below validate again; this
+            // profile has passed.
+            profile.checked = true;
             g15_stage(format_args!("submit: entry, profile rendered and validated"))?;
             // Program/USC addresses are offsets from the range-5 base
             // (0x100_0000_0000); VDM/TVB use their own range-1 window base,

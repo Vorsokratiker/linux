@@ -262,6 +262,10 @@ kernel::module_platform_driver! {
             default: 0,
             description: "G15 F2 experiment: publish a render no sooner than this many us after the previous render job finished (0: off)",
         },
+        g15_profile_cache: u32 {
+            default: 1,
+            description: "G15 row 19: 1 (default) keeps each queue's last parsed render profile and reuses it while the submitted profile bytes are unchanged, validating it once; 0 parses and validates the profile on every render (~40 us CPU per render)",
+        },
         g15_job_timing: u32 {
             default: 0,
             description: "G15 diagnostic: 1 logs one G15T line per render job with CLOCK_MONOTONIC ns stamps (submit in, slot, published, TA done, 3D done, finish) and the GPU timing record; 2 also sums each submit stage's ns per ordinal (g15_accounting stage_ns); 3 logs each stage (G15S) instead",

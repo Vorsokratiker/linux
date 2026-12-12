@@ -1219,6 +1219,8 @@ pub(crate) struct QueueInner {
     // finished, so teardown never races a half-published render pair.
     #[ver(G == G15)]
     g15_publish_gate: Arc<Mutex<bool>>,
+    // Row 19: the last parsed render profile (see `G15CachedProfile`).
+    g15_profile_cache: g15_render_job::G15ProfileCache,
     // mmu::Vm id of this queue's VM: the job slot's owner while its job runs.
     #[ver(G == G15)]
     g15_vm_id: u64,
@@ -3201,6 +3203,7 @@ impl Queue::ver {
                 g15_last_render_target: None,
                 #[ver(G == G15)]
                 g15_publish_gate: Arc::pin_init(new_mutex!(false, "g15_publish_gate"), GFP_KERNEL)?,
+                g15_profile_cache: Arc::pin_init(new_mutex!(None, "g15_profile_cache"), GFP_KERNEL)?,
                 #[ver(G == G15)]
                 g15_vm_id,
                 #[ver(G == G15)]

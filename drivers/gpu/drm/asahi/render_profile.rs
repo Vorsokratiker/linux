@@ -1151,6 +1151,7 @@ impl G15KernelProfile {
             })
         };
         Ok(G15RenderProfile {
+            checked: false,
             ready,
             unresolved: self.unresolved,
             kind,
