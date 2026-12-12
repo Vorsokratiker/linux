@@ -705,7 +705,7 @@ pub(crate) fn g15_tiles(width: u16, height: u16) -> (u64, u64) {
 }
 
 /// Number of registers [`g15_user_reg_overrides`] writes.
-pub(crate) const G15_USER_REG_COUNT: usize = 31;
+pub(crate) const G15_USER_REG_COUNT: usize = 32;
 
 /// I09 R3: `drm_asahi_cmd_render` field to G15 register, with the legacy
 /// G15 arm's formulas (`queue/render.rs`): each field is the register value
@@ -713,7 +713,8 @@ pub(crate) const G15_USER_REG_COUNT: usize = 31;
 /// that are native (N) in the I04 triangle profile and equal Mesa's value
 /// there (research/g15-i09-ordinary-render.md section 2). The scissor and
 /// depth-bias bases, 0x15021, layers, utile and sample registers stay with
-/// the profile.
+/// the profile, except 0x10051 (tile-buffer blocks per utile), which
+/// follows the command's sample size.
 ///
 /// I09 R4: the size registers, as the native 128x128, 160x160, 256x256 and
 /// 200x120 captures relate them to the target (32x32 tiles, `tx` by `ty`):
@@ -789,6 +790,10 @@ pub(crate) fn g15_user_reg_overrides(
         o(Frag, 0x15309, f.isp_bgobjvals.into()),
         o(Frag, 0x15211, size),
         o(Frag, 0x15321, f.isp_zls_pixels.into()),
+        // Tile-buffer blocks per utile from the command's sample size (run Q;
+        // `render_input::g15_tib_blocks`). The firmware parameter
+        // desc_610_9b8 mirrors it.
+        o(Frag, 0x10051, f.tib_blocks.into()),
         o(Frag, 0x15329, f.depth_base),
         o(Frag, 0x15331, f.depth_base),
         // Stencil (`g15_render_stencil`, uncompressed level-0 S8; Apple's
