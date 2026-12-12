@@ -709,7 +709,7 @@ pub(crate) fn g15_tiles(width: u16, height: u16) -> (u64, u64) {
 }
 
 /// Number of registers [`g15_user_reg_overrides`] writes.
-pub(crate) const G15_USER_REG_COUNT: usize = 34;
+pub(crate) const G15_USER_REG_COUNT: usize = 35;
 
 /// I09 R3: `drm_asahi_cmd_render` field to G15 register, with the legacy
 /// G15 arm's formulas (`queue/render.rs`): each field is the register value
@@ -804,6 +804,9 @@ pub(crate) fn g15_user_reg_overrides(
         o(Ta, 0x10139, f.ppp_multisamplectl),
         o(Frag, 0x15301, f.isp_bgobjdepth.into()),
         o(Frag, 0x15309, f.isp_bgobjvals.into()),
+        // ISP_OCLQRY_BASE: occlusion query results (0, the profile's
+        // native value, without queries).
+        o(Frag, 0x15311, f.oclqry_base),
         o(Frag, 0x15211, size),
         o(Frag, 0x15321, f.isp_zls_pixels.into()),
         // Tile-buffer blocks per utile and, for MSAA, the sample count above
