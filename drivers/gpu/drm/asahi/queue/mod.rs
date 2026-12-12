@@ -3641,9 +3641,17 @@ impl Queue::ver {
         if w == 0 || h == 0 {
             return Err(EINVAL);
         }
-        let (page_w, page_h) =
-            g15_zs_page_px(bytes_px * u32::from(regs.samples.max(1))).ok_or(ENODEV)?;
-        let bytes = w.div_ceil(page_w) * h.div_ceil(page_h) * 0x4000;
+        let px_bytes = bytes_px * u32::from(regs.samples.max(1));
+        let (page_w, page_h) = g15_zs_page_px(px_bytes).ok_or(ENODEV)?;
+        // Level 0 as ail lays it out: whole 16 KiB tiles when the image
+        // covers at least one tile in both directions, otherwise the
+        // power-of-two miptree (w and h rounded up to powers of two, smaller
+        // square tiles), which can be far smaller than whole pages.
+        let bytes = if w >= page_w && h >= page_h {
+            w.div_ceil(page_w) * h.div_ceil(page_h) * 0x4000
+        } else {
+            w.next_power_of_two() * h.next_power_of_two() * u64::from(px_bytes)
+        };
         let end = base.checked_add(bytes).ok_or(EINVAL)?;
         let mut list = Reader::new(attachments);
         while !list.is_empty() {
