@@ -168,6 +168,23 @@ pub(crate) struct G15UserRegFields {
     /// No `PROCESS_EMPTY_TILES`: Mesa clears nothing, so this render only
     /// loads and continues earlier contents (3D 0x10039 process-empty-tiles off).
     pub(crate) load_pass: bool,
+    /// 3D 0x10051, the 2 KiB tile-buffer blocks per 32x32 utile, from the
+    /// command's `sample_size_B` ([`g15_tib_blocks`]).
+    pub(crate) tib_blocks: u32,
+}
+
+/// Run Q (macOS, 10 render configs): 3D 0x10051 is the 2 KiB blocks per
+/// 32x32 utile, `sample_size_B * 1024 / 2048`, with the sample size 8, 16 or
+/// 32: 4 for one RGBA8 or RGBA16F target or two RGBA8, 8 for four RGBA8 or
+/// RGBA8 + RGBA16F, 16 for four RGBA16F. One sample and 32x32 utiles only
+/// (MSAA changes the utile and the upper half of 0x10051). Zero fields (the
+/// HYBRID commands) mean the profile's single 8-byte sample.
+fn g15_tib_blocks(samples: u8, utile_w: u8, utile_h: u8, sample_size: u8) -> Result<u32> {
+    if samples > 1 || !matches!((utile_w, utile_h), (0, 0) | (32, 32)) || sample_size > 32 {
+        return Err(ENODEV);
+    }
+    let size = u32::from(sample_size).max(8).next_power_of_two();
+    Ok(size * 32 * 32 / 2048)
 }
 
 /// (offset, width) of every `drm_asahi_cmd_render` field in
@@ -233,6 +250,16 @@ fn user_reg_fields(cmd: &[u8]) -> Result<G15UserRegFields> {
         stencil_base: 0,
         isp_arrays: None,
         load_pass: false,
+        tib_blocks: {
+            use uapi::drm_asahi_cmd_render as C;
+            use core::mem::offset_of;
+            g15_tib_blocks(
+                cmd[offset_of!(C, samples)],
+                cmd[offset_of!(C, utile_width_px)],
+                cmd[offset_of!(C, utile_height_px)],
+                cmd[offset_of!(C, sample_size_B)],
+            )?
+        },
     };
     // Plain renders may be larger with `g15_render_max_dim`; `instantiate`
     // applies that limit.
