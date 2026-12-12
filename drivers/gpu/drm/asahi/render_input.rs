@@ -162,6 +162,11 @@ pub(crate) struct G15UserRegFields {
     /// uncompressed single-level S8 buffer, 0 without one. Checked against
     /// the command's attachments like the depth base.
     pub(crate) stencil_base: u64,
+    /// 3D 0x15311 (ISP_OCLQRY_BASE): the occlusion query result array the
+    /// render's visibility counters update, from the command's
+    /// `isp_oclqry_base` (0 without queries). The built-in profile's 0 made
+    /// every counted draw update address 0 (a ZLS fault).
+    pub(crate) oclqry_base: u64,
     /// R9 (`g15_render_user_isp_arrays`): the command's ISP scissor and
     /// depth-bias array bases, used instead of the bundle's when present.
     pub(crate) isp_arrays: Option<[u64; 2]>,
@@ -323,6 +328,7 @@ fn user_reg_fields(cmd: &[u8]) -> Result<G15UserRegFields> {
         isp_zls_pixels: 0,
         depth_base: 0,
         stencil_base: 0,
+        oclqry_base: 0,
         isp_arrays: None,
         load_pass: false,
         tib_blocks: tib.blocks_reg,
@@ -416,6 +422,10 @@ pub(crate) fn plain_command(payload: &[u8]) -> Result<(u64, KBox<G15UserRegField
     regs.isp_zls_pixels = le(&cmd[core::mem::offset_of!(R, isp_zls_pixels)..][..4]) as u32;
     regs.depth_base = le(&cmd[core::mem::offset_of!(R, depth)..][..8]);
     regs.stencil_base = stencil_base;
+    regs.oclqry_base = le(&cmd[core::mem::offset_of!(R, isp_oclqry_base)..][..8]);
+    if regs.oclqry_base & 0xf != 0 || regs.oclqry_base >> 48 != 0 {
+        return Err(EINVAL);
+    }
     let zs = regs.depth_base != 0 || regs.stencil_base != 0;
     // ISP_ZLS_PIXELS holds width - 1 and height - 1, so it is 0 for a 1x1
     // render with a depth or stencil buffer (plan row 5).
