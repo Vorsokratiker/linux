@@ -197,7 +197,9 @@ pub(crate) struct G15Tib {
 /// sample count goes to the upper half of 0x10051 (0x20008, 0x40008 for 8
 /// bytes). The utile configuration (3D 0x10009, TA 0x10149) is
 /// `(w / 16) << 12 | (h / 16) << 14 | log2(samples)`: 0xa000, 0xa001,
-/// 0x6002. A tile holds at most 32 KiB, so `sample_size * samples <= 32`.
+/// 0x6002. A utile holds at most 32 KiB (16 blocks, natively one sample of
+/// 32 bytes, or two of 16), so a 32x16 utile takes four samples of 16 bytes
+/// (4x RGBA32F).
 /// Zero fields (the HYBRID commands) mean the profile's single 8-byte
 /// sample in 32x32 utiles.
 const fn g15_tib(samples: u8, utile_w: u8, utile_h: u8, sample_size: u8) -> Option<G15Tib> {
@@ -213,10 +215,10 @@ const fn g15_tib(samples: u8, utile_w: u8, utile_h: u8, sample_size: u8) -> Opti
         size = 8;
     }
     let size = size.next_power_of_two();
-    if size * samples > 32 {
+    let blocks = size * uw * uh * samples / 2048;
+    if size > 32 || blocks > 16 {
         return None;
     }
-    let blocks = size * uw * uh * samples / 2048;
     Some(G15Tib {
         blocks_reg: blocks | if samples > 1 { samples << 16 } else { 0 },
         utile_config: ((uw / 16) << 12) | ((uh / 16) << 14) | log2,
@@ -225,7 +227,7 @@ const fn g15_tib(samples: u8, utile_w: u8, utile_h: u8, sample_size: u8) -> Opti
     })
 }
 
-// Run Q's values; refused: more than 32 bytes per pixel, other utiles.
+// Run Q's values; refused: more than 32 KiB per utile, other utiles.
 const _: () = {
     const fn t(s: u8, w: u8, h: u8, z: u8) -> (u32, u32, u8) {
         match g15_tib(s, w, h, z) {
@@ -243,7 +245,8 @@ const _: () = {
     assert!(matches!(t(4, 32, 16, 8), (0x40008, 0x6002, 2)));
     assert!(matches!(t(1, 32, 32, 40), (0, 0, 0)));
     assert!(matches!(t(2, 32, 32, 32), (0, 0, 0)));
-    assert!(matches!(t(4, 32, 16, 16), (0, 0, 0)));
+    assert!(matches!(t(4, 32, 16, 16), (0x40010, 0x6002, 2)));
+    assert!(matches!(t(4, 32, 16, 32), (0, 0, 0)));
     assert!(matches!(t(4, 32, 32, 8), (0, 0, 0)));
     assert!(matches!(t(1, 16, 16, 8), (0, 0, 0)));
 };
