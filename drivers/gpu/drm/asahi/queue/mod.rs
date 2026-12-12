@@ -3600,54 +3600,55 @@ impl Queue::ver {
         bridge.instantiate(vdm, target, regs)
     }
 
-    /// Bridge depth: the D32F image at `depth.base` (GPU tiling, 64x64
-    /// pixels per 16 KiB page; D16 128x64 per page), counted in whole pages,
-    /// must lie inside one of the command's attachments, which
-    /// `g15_check_attachments` checked against the VM. A target under one
-    /// page per side is allowed (plan row 5): Mesa pads its buffer to hold
-    /// whole pages, so the store stays inside it whatever layout the depth
-    /// unit uses for that size.
+    /// Bridge depth: the D32F image at `depth.base` (GPU tiling, one 16 KiB
+    /// page per tile), counted in whole pages, must lie inside one of the
+    /// command's attachments, which `g15_check_attachments` checked against
+    /// the VM. A target under one page per side is allowed (plan row 5):
+    /// Mesa pads its buffer to hold whole pages, so the store stays inside it
+    /// whatever layout the depth unit uses for that size. Multisampled depth
+    /// (run R) keeps a pixel's samples together, so a page holds fewer
+    /// pixels ([`g15_zs_page_px`]); 256x256 D32F at 4x is 1 MiB, as natively.
     // G15-only; the other generations compile it without a caller.
     #[allow(dead_code)]
     fn g15_check_depth(regs: &crate::render_input::G15UserRegFields, attachments: &[u8]) -> Result {
-        let (w, h) = (u64::from(regs.width_px), u64::from(regs.height_px));
-        // ZLS control Z format (bits 25-26): 0 = 32F (64x64 px per 16 KiB
-        // page), 2 = 16 (128x64 px per page); others are ENODEV.
-        let page_w = match (regs.zls_ctrl >> 25) & 3 {
-            0 => 64,
-            2 => 128,
+        // ZLS control Z format (bits 25-26): 0 = 32F, 2 = 16; others are
+        // ENODEV.
+        let bytes_px = match (regs.zls_ctrl >> 25) & 3 {
+            0 => 4,
+            2 => 2,
             _ => return Err(ENODEV),
         };
-        if w == 0 || h == 0 {
-            return Err(EINVAL);
-        }
-        let bytes = w.div_ceil(page_w) * h.div_ceil(64) * 0x4000;
-        let end = regs.depth_base.checked_add(bytes).ok_or(EINVAL)?;
-        let mut list = Reader::new(attachments);
-        while !list.is_empty() {
-            let a: uapi::drm_asahi_attachment = list.read()?;
-            if a.pointer <= regs.depth_base && a.pointer.checked_add(a.size).is_some_and(|e| end <= e) {
-                return Ok(());
-            }
-        }
-        Err(EINVAL)
+        Self::g15_check_zs(regs, regs.depth_base, bytes_px, attachments)
     }
 
-    /// Bridge stencil: the S8 image at `stencil.base` (GPU tiling, 128x128
-    /// pixels per 16 KiB page), counted in whole pages, must lie inside one
-    /// of the command's attachments; smaller targets as for depth.
+    /// Bridge stencil: the S8 image at `stencil.base`, as for depth (128x128
+    /// pixels per page at one sample).
     #[allow(dead_code)]
     fn g15_check_stencil(regs: &crate::render_input::G15UserRegFields, attachments: &[u8]) -> Result {
+        Self::g15_check_zs(regs, regs.stencil_base, 1, attachments)
+    }
+
+    /// The image at `base` of `bytes_px` bytes per sample, counted in whole
+    /// pages, lies inside one of the command's attachments.
+    #[allow(dead_code)]
+    fn g15_check_zs(
+        regs: &crate::render_input::G15UserRegFields,
+        base: u64,
+        bytes_px: u32,
+        attachments: &[u8],
+    ) -> Result {
         let (w, h) = (u64::from(regs.width_px), u64::from(regs.height_px));
         if w == 0 || h == 0 {
             return Err(EINVAL);
         }
-        let bytes = w.div_ceil(128) * h.div_ceil(128) * 0x4000;
-        let end = regs.stencil_base.checked_add(bytes).ok_or(EINVAL)?;
+        let (page_w, page_h) =
+            g15_zs_page_px(bytes_px * u32::from(regs.samples.max(1))).ok_or(ENODEV)?;
+        let bytes = w.div_ceil(page_w) * h.div_ceil(page_h) * 0x4000;
+        let end = base.checked_add(bytes).ok_or(EINVAL)?;
         let mut list = Reader::new(attachments);
         while !list.is_empty() {
             let a: uapi::drm_asahi_attachment = list.read()?;
-            if a.pointer <= regs.stencil_base && a.pointer.checked_add(a.size).is_some_and(|e| end <= e) {
+            if a.pointer <= base && a.pointer.checked_add(a.size).is_some_and(|e| end <= e) {
                 return Ok(());
             }
         }
@@ -4478,5 +4479,19 @@ impl Drop for Queue::ver {
         if self.g15_teardown_slot.is_none() {
             self.inner.retain();
         }
+    }
+}
+
+/// Pixels per 16 KiB page of a GPU-tiled image with `bytes` per pixel (all
+/// of a pixel's samples), as Mesa lays it out (`ail_get_max_tile_size`).
+#[allow(dead_code)]
+const fn g15_zs_page_px(bytes: u32) -> Option<(u64, u64)> {
+    match bytes {
+        1 => Some((128, 128)),
+        2 => Some((128, 64)),
+        4 => Some((64, 64)),
+        8 => Some((64, 32)),
+        16 => Some((32, 32)),
+        _ => None,
     }
 }
