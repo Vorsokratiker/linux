@@ -168,24 +168,85 @@ pub(crate) struct G15UserRegFields {
     /// No `PROCESS_EMPTY_TILES`: Mesa clears nothing, so this render only
     /// loads and continues earlier contents (3D 0x10039 process-empty-tiles off).
     pub(crate) load_pass: bool,
-    /// 3D 0x10051, the 2 KiB tile-buffer blocks per 32x32 utile, from the
-    /// command's `sample_size_B` ([`g15_tib_blocks`]).
+    /// 3D 0x10051: the 2 KiB tile-buffer blocks per utile, with the sample
+    /// count above them for MSAA, from the command ([`g15_tib`]).
     pub(crate) tib_blocks: u32,
+    /// 3D 0x10009 and TA 0x10149, the utile configuration ([`g15_tib`]).
+    pub(crate) utile_config: u32,
+    /// Utiles per 32x32 tile vertically: 2 for the 32x16 utiles of 4x
+    /// MSAA, else 1 (utiles are always 32 pixels wide).
+    pub(crate) utiles_per_tile_y: u8,
+    /// Samples per pixel (1, 2 or 4).
+    pub(crate) samples: u8,
+}
+
+/// Tile-buffer state of a command ([`g15_tib`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct G15Tib {
+    pub(crate) blocks_reg: u32,
+    pub(crate) utile_config: u32,
+    pub(crate) utiles_per_tile_y: u8,
+    pub(crate) samples: u8,
 }
 
 /// Run Q (macOS, 10 render configs): 3D 0x10051 is the 2 KiB blocks per
-/// 32x32 utile, `sample_size_B * 1024 / 2048`, with the sample size 8, 16 or
-/// 32: 4 for one RGBA8 or RGBA16F target or two RGBA8, 8 for four RGBA8 or
-/// RGBA8 + RGBA16F, 16 for four RGBA16F. One sample and 32x32 utiles only
-/// (MSAA changes the utile and the upper half of 0x10051). Zero fields (the
-/// HYBRID commands) mean the profile's single 8-byte sample.
-fn g15_tib_blocks(samples: u8, utile_w: u8, utile_h: u8, sample_size: u8) -> Result<u32> {
-    if samples > 1 || !matches!((utile_w, utile_h), (0, 0) | (32, 32)) || sample_size > 32 {
-        return Err(ENODEV);
+/// utile, `sample_size * utile pixels * samples / 2048`, with the sample size
+/// rounded to 8, 16 or 32 bytes: 4 for one RGBA8 or RGBA16F target or two
+/// RGBA8, 8 for four RGBA8 or RGBA8 + RGBA16F, 16 for four RGBA16F. MSAA:
+/// 2 samples keep 32x32 utiles, 4 samples use 32x16 (two per tile), and the
+/// sample count goes to the upper half of 0x10051 (0x20008, 0x40008 for 8
+/// bytes). The utile configuration (3D 0x10009, TA 0x10149) is
+/// `(w / 16) << 12 | (h / 16) << 14 | log2(samples)`: 0xa000, 0xa001,
+/// 0x6002. A tile holds at most 32 KiB, so `sample_size * samples <= 32`.
+/// Zero fields (the HYBRID commands) mean the profile's single 8-byte
+/// sample in 32x32 utiles.
+const fn g15_tib(samples: u8, utile_w: u8, utile_h: u8, sample_size: u8) -> Option<G15Tib> {
+    let (samples, log2) = match (samples, utile_w, utile_h) {
+        (0 | 1, 0, 0) | (0 | 1, 32, 32) => (1u32, 0u32),
+        (2, 32, 32) => (2, 1),
+        (4, 32, 16) => (4, 2),
+        _ => return None,
+    };
+    let (uw, uh) = if utile_w == 0 { (32u32, 32u32) } else { (utile_w as u32, utile_h as u32) };
+    let mut size = sample_size as u32;
+    if size < 8 {
+        size = 8;
     }
-    let size = u32::from(sample_size).max(8).next_power_of_two();
-    Ok(size * 32 * 32 / 2048)
+    let size = size.next_power_of_two();
+    if size * samples > 32 {
+        return None;
+    }
+    let blocks = size * uw * uh * samples / 2048;
+    Some(G15Tib {
+        blocks_reg: blocks | if samples > 1 { samples << 16 } else { 0 },
+        utile_config: ((uw / 16) << 12) | ((uh / 16) << 14) | log2,
+        utiles_per_tile_y: (32 / uh) as u8,
+        samples: samples as u8,
+    })
 }
+
+// Run Q's values; refused: more than 32 bytes per pixel, other utiles.
+const _: () = {
+    const fn t(s: u8, w: u8, h: u8, z: u8) -> (u32, u32, u8) {
+        match g15_tib(s, w, h, z) {
+            Some(t) => (t.blocks_reg, t.utile_config, t.utiles_per_tile_y),
+            None => (0, 0, 0),
+        }
+    }
+    assert!(matches!(t(1, 32, 32, 8), (4, 0xa000, 1)));
+    assert!(matches!(t(1, 32, 32, 16), (8, 0xa000, 1)));
+    assert!(matches!(t(1, 32, 32, 24), (16, 0xa000, 1)));
+    assert!(matches!(t(1, 32, 32, 32), (16, 0xa000, 1)));
+    assert!(matches!(t(0, 0, 0, 0), (4, 0xa000, 1)));
+    assert!(matches!(t(2, 32, 32, 8), (0x20008, 0xa001, 1)));
+    assert!(matches!(t(2, 32, 32, 16), (0x20010, 0xa001, 1)));
+    assert!(matches!(t(4, 32, 16, 8), (0x40008, 0x6002, 2)));
+    assert!(matches!(t(1, 32, 32, 40), (0, 0, 0)));
+    assert!(matches!(t(2, 32, 32, 32), (0, 0, 0)));
+    assert!(matches!(t(4, 32, 16, 16), (0, 0, 0)));
+    assert!(matches!(t(4, 32, 32, 8), (0, 0, 0)));
+    assert!(matches!(t(1, 16, 16, 8), (0, 0, 0)));
+};
 
 /// (offset, width) of every `drm_asahi_cmd_render` field in
 /// [`G15UserRegFields`], in its field order.
@@ -230,6 +291,17 @@ fn user_reg_fields(cmd: &[u8]) -> Result<G15UserRegFields> {
         let (off, width) = USER_REG_FIELDS[i];
         le(&cmd[off..off + width])
     };
+    let tib = {
+        use uapi::drm_asahi_cmd_render as C;
+        use core::mem::offset_of;
+        g15_tib(
+            cmd[offset_of!(C, samples)],
+            cmd[offset_of!(C, utile_width_px)],
+            cmd[offset_of!(C, utile_height_px)],
+            cmd[offset_of!(C, sample_size_B)],
+        )
+        .ok_or(ENODEV)?
+    };
     let regs = G15UserRegFields {
         zls_ctrl: f(0),
         ppp_multisamplectl: f(1),
@@ -250,16 +322,10 @@ fn user_reg_fields(cmd: &[u8]) -> Result<G15UserRegFields> {
         stencil_base: 0,
         isp_arrays: None,
         load_pass: false,
-        tib_blocks: {
-            use uapi::drm_asahi_cmd_render as C;
-            use core::mem::offset_of;
-            g15_tib_blocks(
-                cmd[offset_of!(C, samples)],
-                cmd[offset_of!(C, utile_width_px)],
-                cmd[offset_of!(C, utile_height_px)],
-                cmd[offset_of!(C, sample_size_B)],
-            )?
-        },
+        tib_blocks: tib.blocks_reg,
+        utile_config: tib.utile_config,
+        utiles_per_tile_y: tib.utiles_per_tile_y,
+        samples: tib.samples,
     };
     // Plain renders may be larger with `g15_render_max_dim`; `instantiate`
     // applies that limit.

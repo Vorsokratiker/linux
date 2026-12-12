@@ -921,6 +921,16 @@ pub(crate) fn build_frag(
         ov.put(offset_of!(FragRaw, g15_rtm_118_78), 4, tx * ty)?;
         // Depth: +0xa50 copies ISP_ZLS_PIXELS (0x15321).
         ov.put(offset_of!(FragRaw, g15_raw_render_2d8_a50), 8, frag(0x15321)?)?;
+        // MSAA (run Q 2x/4x against 1x): +0x48 copies the sample positions
+        // (0x10019), +0x50 is the sample count and +0x54 copies the ISP
+        // macrotile size (0x100b1). Single-sample renders keep the profile's
+        // words (0x88, 1, 0x40004), as before.
+        let samples = frag(0x10051)? >> 16;
+        if samples > 1 {
+            ov.put(offset_of!(FragRaw, g15_rtm_b0_48), 8, frag(0x10019)?)?;
+            ov.put(offset_of!(FragRaw, g15_rtm_b8_50), 4, samples)?;
+            ov.put(offset_of!(FragRaw, g15_rtm_bc_54), 4, frag(0x100b1)?)?;
+        }
     }
     // Partial programs (native D32F/R4 captures): partial background spec
     // and USC at JobParameters3 +0x928/+0x930, partial end-of-tile at
