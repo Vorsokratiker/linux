@@ -705,16 +705,17 @@ pub(crate) fn g15_tiles(width: u16, height: u16) -> (u64, u64) {
 }
 
 /// Number of registers [`g15_user_reg_overrides`] writes.
-pub(crate) const G15_USER_REG_COUNT: usize = 32;
+pub(crate) const G15_USER_REG_COUNT: usize = 34;
 
 /// I09 R3: `drm_asahi_cmd_render` field to G15 register, with the legacy
 /// G15 arm's formulas (`queue/render.rs`): each field is the register value
 /// unchanged, except 0x15211 = `height_px << 32 | width_px`. Only registers
 /// that are native (N) in the I04 triangle profile and equal Mesa's value
 /// there (research/g15-i09-ordinary-render.md section 2). The scissor and
-/// depth-bias bases, 0x15021, layers, utile and sample registers stay with
-/// the profile, except 0x10051 (tile-buffer blocks per utile), which
-/// follows the command's sample size.
+/// depth-bias bases, 0x15021 and layers stay with the profile; the
+/// tile-buffer blocks per utile (0x10051), the utile configuration (3D
+/// 0x10009, TA 0x10149, 0x16068 bits 40-43) and the sample positions follow
+/// the command's sample size, sample count and utile (run Q, MSAA included).
 ///
 /// I09 R4: the size registers, as the native 128x128, 160x160, 256x256 and
 /// 200x120 captures relate them to the target (32x32 tiles, `tx` by `ty`):
@@ -739,16 +740,20 @@ pub(crate) fn g15_user_reg_overrides(
     let (tx, ty) = g15_tiles(f.width_px, f.height_px);
     let tiles = ((ty - 1) << 12) | (tx - 1);
     let tile_fields = ((ty - 1) << 53) | ((tx - 1) << 44);
-    // Tiling geometry, as `get_tiling_params` derives it for one layer and
-    // 32x32 utiles (one utile per tile): 4x4 macrotiles, each a multiple of
-    // 4 tiles per side. The native refs (all <= 256 px) only show the 128x128
-    // values, which these reproduce; larger targets need their own.
+    // Tiling geometry, as `get_tiling_params` derives it for one layer:
+    // 4x4 macrotiles, each a multiple of 4 tiles per side. The native refs
+    // (all <= 256 px) only show the 128x128 values, which these reproduce;
+    // larger targets need their own. The region and TPC strides and the ISP
+    // macrotile size count utiles: two per tile with 4x MSAA's 32x16 utiles
+    // (run Q 256x256: 0x14 -> 0x28, 0x20 -> 0x40, 0x40004 -> 0x40008).
     let tpm_x = tx.div_ceil(4).next_multiple_of(4);
     let tpm_y = ty.div_ceil(4).next_multiple_of(4);
     let tiles_per_mtile = tpm_x * tpm_y;
-    let rgn_size = (5 * tiles_per_mtile).next_multiple_of(4) / 4;
+    let upt = u64::from(f.utiles_per_tile_y.max(1));
+    let rgn_size = (5 * tiles_per_mtile * upt).next_multiple_of(4) / 4;
     let mtile = |t: u64| (3 * t) | ((2 * t) << 9) | (t << 18);
-    let isp_mtile = tpm_y | (tpm_x << 16);
+    let isp_mtile = (tpm_y * upt) | (tpm_x << 16);
+    let utile_config = u64::from(f.utile_config);
     // Tiler mode selectors (3D 0x10039 0x280, TA 0x10141 0x200, 3D 0x16068
     // bit 37) off, as both renders of the native 2560x1664 clear+store,
     // load+store pair have them; and 0x10039's process-empty-tiles bit from
@@ -771,13 +776,20 @@ pub(crate) fn g15_user_reg_overrides(
         o(Ta, 0x1c069, mtile(tpm_x)),
         o(Ta, 0x1c071, mtile(tpm_y)),
         o(Ta, 0x1c081, tiles_per_mtile),
-        o(Ta, 0x1c0a9, 8 * tiles_per_mtile / 4),
+        o(Ta, 0x1c0a9, 8 * tiles_per_mtile * upt / 4),
         o(Frag, 0x100b1, isp_mtile),
         o(Frag, 0x16030, isp_mtile),
         o(Ta, 0x10129, ((h - 1) << 16) | (w - 1)),
         o(Ta, 0x101b9, tiles),
         o(Frag, 0x100d9, tiles),
-        m(Frag, 0x16068, tile_fields, (0x1ff << 53) | (0x1ff << 44) | (1 << 37)),
+        m(
+            Frag,
+            0x16068,
+            tile_fields | ((utile_config & 0xf000) << 28),
+            (0x1ff << 53) | (0x1ff << 44) | (0xf << 40) | (1 << 37),
+        ),
+        o(Frag, 0x10009, utile_config),
+        o(Ta, 0x10149, utile_config),
         o(Frag, 0x10039, pet),
         o(Ta, 0x10141, 0),
         o(Frag, 0x15131, f.isp_merge_upper_x.into()),
@@ -790,8 +802,8 @@ pub(crate) fn g15_user_reg_overrides(
         o(Frag, 0x15309, f.isp_bgobjvals.into()),
         o(Frag, 0x15211, size),
         o(Frag, 0x15321, f.isp_zls_pixels.into()),
-        // Tile-buffer blocks per utile from the command's sample size (run Q;
-        // `render_input::g15_tib_blocks`). The firmware parameter
+        // Tile-buffer blocks per utile and, for MSAA, the sample count above
+        // them (run Q; `render_input::g15_tib`). The firmware parameter
         // desc_610_9b8 mirrors it.
         o(Frag, 0x10051, f.tib_blocks.into()),
         o(Frag, 0x15329, f.depth_base),

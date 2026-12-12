@@ -2532,14 +2532,16 @@ impl super::QueueInner::ver {
         m_res: &mut Option<G15StageMark>,
     ) -> Result<KBox<G15RenderResources>> {
         // W6 consistency check only: the profile sizes are what gets
-        // allocated. 32x32 utiles give the smallest tree minimum.
+        // allocated. 32x32 utiles give the smallest tree minimum; 4x MSAA's
+        // 32x16 utiles (two per tile) double the tile map and TPC.
         // SAFETY: drm_asahi_cmd_render is plain old data (AnyBitPattern).
         let mut shape: uapi::drm_asahi_cmd_render = unsafe { core::mem::zeroed() };
         shape.width_px = user.width();
         shape.height_px = user.height();
         shape.layers = 1;
         shape.utile_width_px = 32;
-        shape.utile_height_px = 32;
+        shape.utile_height_px =
+            32 / user.user_regs().map_or(1, |f| f.utiles_per_tile_y.max(1));
         let tile_info = super::QueueInner::ver::get_tiling_params(&shape, 1)?;
         // The render target sits at its fixed native VA; the previous
         // pass's target (kept for READBACK) must release that range
