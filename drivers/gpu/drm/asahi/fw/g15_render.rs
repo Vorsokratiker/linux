@@ -377,6 +377,10 @@ pub(crate) enum G15ViewKind {
 /// The kernel-owned part of one `g15-render-bundle-v1` profile.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct G15RenderProfile<'a> {
+    /// Row 19: `validate()` already passed for this profile; the command
+    /// builders' own calls then return at once (a render validated it four
+    /// times).
+    pub(crate) checked: bool,
     /// Bundle `ready`.
     pub(crate) ready: bool,
     /// Number of bundle `unresolved` items.
@@ -952,6 +956,9 @@ impl G15RenderProfile<'_> {
     /// never publishes; a TRIAL view publishes only under the trial switch.
     /// `ready` and every structural check still apply.
     pub(crate) fn validate(&self) -> Result {
+        if self.checked {
+            return Ok(());
+        }
         if !self.ready || (self.unresolved != 0 && self.kind == G15ViewKind::Replay) {
             return Err(EINVAL);
         }
@@ -1150,6 +1157,7 @@ mod tests {
             patches: &f.patches,
         };
         G15RenderProfile {
+            checked: false,
             ready: true,
             unresolved: 0,
             kind: G15ViewKind::Replay,
