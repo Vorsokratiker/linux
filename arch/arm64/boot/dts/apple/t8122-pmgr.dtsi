@@ -117,6 +117,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "pms_c1ppt";
+		/* Off -> GPU clock generator skips 1 of 4 cycles at every OPP (macOS keeps it on) */
+		apple,always-on;
 	};
 
 	ps_soc_rc: power-controller@168 {
