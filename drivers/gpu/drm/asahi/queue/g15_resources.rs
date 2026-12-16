@@ -1493,7 +1493,18 @@ impl G15RenderHeaps<'_> {
 
 /// Device-global PB descriptor-table slot allocator (256 records of 0x10,
 /// `InitData` RuntimePointers `+0x2b0`). W8 creates one in `GpuManager`.
-pub(crate) struct G15PbSlotAllocator(Arc<Mutex<[u64; 4]>>);
+pub(crate) struct G15PbSlotAllocator(Arc<Mutex<G15PbSlotMap>>);
+
+struct G15PbSlotMap {
+    /// Leased slots, one bit each.
+    used: [u64; 4],
+    /// Where the search for the next slot starts (below `G15_PB_ROTATE`).
+    next: u8,
+}
+
+/// New queues rotate over this many slots before the rest of the table is
+/// used.
+const G15_PB_ROTATE: usize = 32;
 
 /// Number of PB descriptor-table records (`fw/initdata.rs` table length).
 const G15_PB_DESC_SLOTS: usize = 0x100;
@@ -1502,23 +1513,33 @@ const _: [(); 0x10] = [(); core::mem::size_of::<fw::initdata::raw::G15PBDescript
 impl G15PbSlotAllocator {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self(Arc::pin_init(
-            kernel::new_mutex!([0u64; 4], "g15_pb_desc_slots"),
+            kernel::new_mutex!(G15PbSlotMap { used: [0u64; 4], next: 0 }, "g15_pb_desc_slots"),
             GFP_KERNEL,
         )?))
     }
 
     /// Debugfs: slots currently leased.
     pub(crate) fn in_use(&self) -> u32 {
-        self.0.lock().iter().map(|w| w.count_ones()).sum()
+        self.0.lock().used.iter().map(|w| w.count_ones()).sum()
     }
 
-    /// Take the lowest free slot.
+    /// Take the next free slot in rotation, so that a slot rests as long as
+    /// possible after its queue is gone. The GPU keeps state of a slot until
+    /// it is reset or powered off: with the lowest free slot, the first render
+    /// of a new client got the slot of the client that had just exited, and
+    /// faulted if the GPU had stayed busy in between. Such a fault can take
+    /// the firmware down with it.
     pub(crate) fn acquire(&self) -> Result<G15PbSlotLease> {
         let mut map = self.0.lock();
-        for slot in 0..G15_PB_DESC_SLOTS {
+        let start = usize::from(map.next);
+        for i in 0..G15_PB_DESC_SLOTS {
+            let slot = if i < G15_PB_ROTATE { (start + i) % G15_PB_ROTATE } else { i };
             let (w, b) = (slot / 64, slot % 64);
-            if map[w] & (1u64 << b) == 0 {
-                map[w] |= 1u64 << b;
+            if map.used[w] & (1u64 << b) == 0 {
+                map.used[w] |= 1u64 << b;
+                if slot < G15_PB_ROTATE {
+                    map.next = ((slot + 1) % G15_PB_ROTATE) as u8;
+                }
                 return Ok(G15PbSlotLease {
                     map: self.0.clone(),
                     slot: slot as u8,
@@ -1531,7 +1552,7 @@ impl G15PbSlotAllocator {
 
 /// One PB descriptor-table slot. Released on drop.
 pub(crate) struct G15PbSlotLease {
-    map: Arc<Mutex<[u64; 4]>>,
+    map: Arc<Mutex<G15PbSlotMap>>,
     slot: u8,
 }
 
@@ -1544,7 +1565,7 @@ impl G15PbSlotLease {
 impl Drop for G15PbSlotLease {
     fn drop(&mut self) {
         let slot = self.slot as usize;
-        self.map.lock()[slot / 64] &= !(1u64 << (slot % 64));
+        self.map.lock().used[slot / 64] &= !(1u64 << (slot % 64));
     }
 }
 
