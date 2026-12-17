@@ -1097,7 +1097,17 @@ impl Resources {
         };
         dev_info!(pdev.as_ref(), "G15 PMP report: step ready-read\n");
         pause();
-        let ready = readq(0x10);
+        // g15_pmp publishes READY ~250 ms after its own probe returns, which
+        // can be after asahi probes: wait for it, at most 2 s.
+        let mut ready = readq(0x10);
+        for _ in 0..200 {
+            if ready & 1 != 0 {
+                break;
+            }
+            // SAFETY: plain sleep.
+            unsafe { kernel::bindings::msleep(10) };
+            ready = readq(0x10);
+        }
         let result = if ready & 1 == 0 {
             dev_err!(pdev.as_ref(), "G15 PMP report: PMP not READY (+0x10 = {:#x}); not reported\n", ready);
             Err(EIO)
