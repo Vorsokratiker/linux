@@ -19,12 +19,22 @@
  * level costs 0.4 W). Every CPU samples its own idle time every 10 ms with a
  * deferrable timer, so that sampling never wakes an idle CPU; a busy CPU uses
  * a normal timer, so that its request is withdrawn after it goes idle.
+ *
+ * The PMP also has to be told which devices are powered: one bit per device
+ * in SOC-DEV-PS-REQ (index 0x100), which it answers in SOC-DEV-PS-ACK
+ * (0x108). ApplePMGR sets the bit when it turns the device's power domain on;
+ * the GPU driver does that for the GPU. Without the external display's bit
+ * (DISPEXT, 12) the external display controller's firmware never finishes a
+ * mode switch while the PMP runs: it stops before retraining the link and
+ * the monitor stays black. The bit is set here while DISPEXT_SYS is on.
  */
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpuhotplug.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/percpu.h>
 #include <linux/spinlock.h>
@@ -37,6 +47,15 @@
 #define PTD_READY	0x1
 #define PTD_DVFS_STATE	0x8
 #define PTD_DVFS_REQ	0x110
+#define PTD_PS_REQ	0x100
+#define PTD_PS_ACK	0x108
+#define PS_DISP		BIT_ULL(11)
+#define PS_DISPEXT	BIT_ULL(12)
+/* PMGR power state registers; the actual state is bits 7:4, 0xf is on. */
+#define PMGR_PS		0x2d0700000ULL
+#define PMGR_DISP_SYS	0x1d8
+#define PMGR_DISPEXT_SYS 0x410
+#define PS_ACK_MS	100
 #define REQ_VALID	BIT_ULL(61)
 #define DCS_MAX		4
 #define SOC_MAX		2
@@ -82,11 +101,87 @@ static bool suspended;
 static int hp_state = -1;
 static bool pm_registered;
 static unsigned int polls;
+static bool started;
 
 static u64 ptd_read(unsigned int idx)
 {
 	return readq(table + idx * 16);
 }
+
+static DEFINE_MUTEX(ps_lock);
+static u64 ps_reported;
+
+static bool pmgr_on(unsigned int reg)
+{
+	void __iomem *ps = ioremap_np(PMGR_PS, 0x1000);
+	bool on;
+
+	if (!ps)
+		return false;
+	on = ((readl(ps + reg) >> 4) & 0xf) == 0xf;
+	iounmap(ps);
+	return on;
+}
+
+/*
+ * Report the display devices in `want` that are powered, withdraw the others
+ * that were reported here. Bits of other devices (the GPU's) are kept.
+ */
+static int ps_report(u64 want)
+{
+	u64 req, now, ack = 0, set = 0, clear;
+	int i;
+
+	if (!table)
+		return -ENODEV;
+	if (!(ptd_read(PTD_READY) & 1))
+		return -EAGAIN;
+	if ((want & PS_DISP) && pmgr_on(PMGR_DISP_SYS))
+		set |= PS_DISP;
+	if ((want & PS_DISPEXT) && pmgr_on(PMGR_DISPEXT_SYS))
+		set |= PS_DISPEXT;
+	mutex_lock(&ps_lock);
+	clear = ps_reported & ~set;
+	req = ptd_read(PTD_PS_REQ);
+	now = (req & ~clear) | set;
+	if (now != req)
+		writeq(now, update + PTD_PS_REQ * 8);
+	for (i = 0; i < PS_ACK_MS; i++) {
+		ack = ptd_read(PTD_PS_ACK);
+		if ((ack & (set | clear)) == set)
+			break;
+		msleep(1);
+	}
+	ps_reported = set;
+	mutex_unlock(&ps_lock);
+	pr_info("g15_pmp_cpu: powered devices %llx -> %llx (wanted %llx), acknowledged %llx%s\n",
+		req, now, want, ack, i < PS_ACK_MS ? "" : " (NOT as requested)");
+	return i < PS_ACK_MS ? 0 : -ETIMEDOUT;
+}
+
+static unsigned int disp_report = PS_DISPEXT;
+
+static int disp_report_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v & ~(unsigned int)(PS_DISP | PS_DISPEXT))
+		return -EINVAL;
+	disp_report = v;
+	/* Before the PMP is ready this only sets what start_fn() reports. */
+	ret = ps_report(v);
+	return ret == -EAGAIN || ret == -ENODEV ? 0 : ret;
+}
+
+static const struct kernel_param_ops disp_report_ops = {
+	.set = disp_report_set,
+	.get = param_get_uint,
+};
+module_param_cb(disp_report, &disp_report_ops, &disp_report, 0644);
+MODULE_PARM_DESC(disp_report, "Display devices reported to the PMP as powered: 0x1000 external (default), 0x800 internal; writing it reports again");
 
 /* With `lock` held */
 static void request(int cluster)
@@ -240,14 +335,19 @@ static void start_fn(struct work_struct *work)
 	pm_registered = !register_pm_notifier(&pm_nb);
 	pr_info("g15_pmp_cpu: requesting memory and fabric levels for the CPU clusters (busy %02x, quiet %02x)\n",
 		busy_level, idle_level);
+	if (disp_report)
+		ps_report(disp_report);
+	/* Only now may others (the GPU driver) change the powered devices. */
+	WRITE_ONCE(started, true);
 }
 
 static int state_get(char *buf, const struct kernel_param *kp)
 {
 	if (!table)
 		return -ENODEV;
-	return sysfs_emit(buf, "ready %llx levels %llx eacc0 %llx (busy cpus %*pbl) pacc0 %llx (busy cpus %*pbl)\n",
-			  ptd_read(PTD_READY), ptd_read(PTD_DVFS_STATE),
+	return sysfs_emit(buf, "ready %llx levels %llx powered %llx acknowledged %llx eacc0 %llx (busy cpus %*pbl) pacc0 %llx (busy cpus %*pbl)\n",
+			  READ_ONCE(started) ? ptd_read(PTD_READY) : 0, ptd_read(PTD_DVFS_STATE),
+			  ptd_read(PTD_PS_REQ), ptd_read(PTD_PS_ACK),
 			  ptd_read(PTD_DVFS_REQ + EACC0), cpumask_pr_args(&busy[EACC0]),
 			  ptd_read(PTD_DVFS_REQ + PACC0), cpumask_pr_args(&busy[PACC0]));
 }
