@@ -64,9 +64,28 @@ static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
 }
 
+#ifdef CONFIG_DRM_FBDEV_EMULATION
+/*
+ * DCP blends every RGB surface with its alpha channel, also the XRGB8888 ones.
+ * The 14.7 firmware shows pixels with alpha 0 as black, and fbcon leaves the
+ * unused byte of XRGB8888 at 0. With ARGB8888 the fbdev helpers fill in an
+ * opaque alpha for every console color.
+ */
+static int apple_drm_fbdev_probe(struct drm_fb_helper *fb_helper,
+				 struct drm_fb_helper_surface_size *sizes)
+{
+	if (sizes->surface_bpp == 32 && sizes->surface_depth == 24)
+		sizes->surface_depth = 32;
+
+	return drm_fbdev_dma_driver_fbdev_probe(fb_helper, sizes);
+}
+#else
+#define apple_drm_fbdev_probe NULL
+#endif
+
 static const struct drm_driver apple_drm_driver = {
 	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(apple_drm_gem_dumb_create),
-	DRM_FBDEV_DMA_DRIVER_OPS,
+	.fbdev_probe		= apple_drm_fbdev_probe,
 	.name			= DRIVER_NAME,
 	.desc			= DRIVER_DESC,
 	.major			= 1,
